@@ -39,6 +39,6 @@
     "videotoolbox"
   ],
   "dependencies": {
-    "tar": "^8.0.2"
+    "tar": "^8.0.5"
   }
 }
