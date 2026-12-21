@@ -16,6 +16,7 @@ LDEXEFLAGS=""
 EXTRALIBS="-ldl -lpthread -lm -lz"
 CONFIGURE_OPTIONS=("--disable-doc" "--disable-ffplay" "--disable-ffprobe" "--enable-hardcoded-tables")
 NONFREE_AND_GPL=false
+ENABLE_QSV=false
 LATEST=false
 MANPAGES=1
 CURRENT_PACKAGE_VERSION=0
@@ -39,7 +40,7 @@ isAppleSilicon() {
 # Are we targetting Linux?
 isLinux() {
 
-  if [[ "${TARGET_OS}" == "alpine" || "${TARGET_OS}" == "debian" || "${TARGET_OS}" == "raspbian" || "${OSTYPE}" == "linux-gnu" ]]; then
+  if [[ "${TARGET_OS}" == "ubuntu" || "${TARGET_OS}" == "alpine" || "${TARGET_OS}" == "debian" || "${TARGET_OS}" == "raspbian" || "${OSTYPE}" == "linux-gnu" ]]; then
 
     return 0
   fi
@@ -345,6 +346,7 @@ usage() {
   echo "      --enable-gpl-and-non-free  Enable GPL and non-free codecs  - https://ffmpeg.org/legal.html"
   echo "  -c, --cleanup                  Remove all working dirs"
   echo "      --latest                   Build latest version of dependencies if newer available"
+  echo "      --enable-qsv               Enable Intel Quick Sync on x86_64 Linux (requires dynamic linking)"
   echo "      --full-static              Build a full static FFmpeg binary (eg. glibc, pthreads etc...) **only Linux**"
   echo "                                 Note: Because of the NSS (Name Service Switch), glibc does not recommend static links."
   echo ""
@@ -368,6 +370,11 @@ while (($# > 0)); do
     --version)
       echo "${SCRIPT_VERSION}"
       exit 0
+      ;;
+
+    --enable-qsv)
+      ENABLE_QSV=true
+      shift
       ;;
 
     -*)
@@ -425,6 +432,24 @@ if [ -z "$bflag" ]; then
   fi
 
   exit 0
+fi
+
+if ${ENABLE_QSV}; then
+
+  # oneVPL and VA-API load the GPU runtime and driver at run time.
+  if ! isLinux || [[ "${TARGET_ARCH}" != "x86_64" || -n "${LDEXEFLAGS}" ]]; then
+
+    echo "Error: --enable-qsv requires x86_64 Linux without --full-static." >&2
+    exit 1
+  fi
+
+  if ! pkg-config --print-errors --exists "vpl >= 2.6" libva libva-drm libdrm; then
+
+    echo "Error: --enable-qsv requires pkg-config and the oneVPL, VA-API and DRM development packages." >&2
+    exit 1
+  fi
+
+  CONFIGURE_OPTIONS+=("--enable-libvpl" "--enable-vaapi" "--enable-libdrm")
 fi
 
 echo "Using ${MJOBS} make jobs simultaneously."
@@ -487,6 +512,18 @@ if ! command_exists "python3"; then
 
   echo "python3 command not found. Lv2 filter and dav1d decoder will not be available."
 fi
+
+# The Ubuntu QSV image provides the Homebridge codec dependencies as development
+# packages. Keep the static targets' source builds and extra codecs unchanged.
+if ${ENABLE_QSV}; then
+
+  LDFLAGS+=" -L/opt/codecs"
+  CONFIGURE_OPTIONS+=("--disable-autodetect" "--enable-zlib" "--enable-libopus" "--enable-libspeex")
+  if ${NONFREE_AND_GPL}; then
+
+    CONFIGURE_OPTIONS+=("--enable-openssl" "--enable-libfdk-aac" "--enable-libx264" "--enable-libx265")
+  fi
+else
 
 ##
 ## build tools
@@ -1315,40 +1352,6 @@ fi
 
 if isLinux && [[ "${TARGET_ARCH}" == "x86_64" ]]; then
 
-#  Unfortunately, libva is broken in static builds of FFmpeg, making QSV out of reach for the time being.
-#  # Intel QSV support.
-#  if build "oneVPL" "v2023.3.1"; then
-#
-#    download "https://github.com/oneapi-src/oneVPL/archive/refs/tags/v2023.3.1.tar.gz" "oneVPL-v2023.3.1.tar.gz"
-#
-#    make_dir build
-#    cd build || exit
-#
-#    execute cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="${WORKSPACE}" -DCMAKE_INSTALL_BINDIR=bin -DCMAKE_INSTALL_LIBDIR=lib \
-#      -DBUILD_DISPATCHER=ON -DBUILD_DEV=ON -DBUILD_PREVIEW=OFF -DBUILD_TOOLS=OFF -DBUILD_TOOLS_ONEVPL_EXPERIMENTAL=OFF -DINSTALL_EXAMPLE_CODE=OFF \
-#      -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTS=OFF ..
-#    execute cmake --build . --config Release
-#    execute cmake --build . --config Release --target install
-#
-#    build_done "oneVPL" "v2023.3.1"
-#  fi
-#
-#  CONFIGURE_OPTIONS+=("--enable-libvpl")
-#
-#  # Libva support.
-#  if build "libva" "latest"; then
-#
-#    download "https://github.com/intel/libva/archive/refs/tags/2.20.0.tar.gz" "libva-2.20.0.tar.gz"
-#
-#    execute env LIBTOOLIZE="${WORKSPACE}/bin/libtoolize" ./autogen.sh --prefix="${WORKSPACE}" --with-drivers-path="/usr/lib/x86_64-linux-gnu/dri" --enable-static --disable-shared
-#    execute make -j ${MJOBS}
-#    execute make install
-#
-#    build_done "libva" "2.20.0"
-#  fi
-#
-#  CONFIGURE_OPTIONS+=("--enable-vaapi")
-
   if command_exists "nvcc"; then
 
     if build "nv-codec" "11.1.5.2"; then
@@ -1405,6 +1408,8 @@ if isLinux && [[ "${TARGET_ARCH}" == "x86_64" ]]; then
 
   CONFIGURE_OPTIONS+=("--enable-amf")
 fi
+
+fi # End of dependency builds.
 
 ##
 ## FFmpeg

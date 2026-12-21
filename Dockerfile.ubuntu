@@ -1,0 +1,17 @@
+# Build the optional x86_64 QSV binary with Ubuntu's oneVPL and VA-API libraries.
+ARG BASE_IMAGE=ubuntu:24.04
+FROM ${BASE_IMAGE}
+
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates curl g++ make nasm pkg-config libvpl-dev libva-dev libdrm-dev libx264-dev libx265-dev \
+      libnuma-dev libfdk-aac-dev libopus-dev libspeex-dev libssl-dev zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Prefer the codec archives while keeping the graphics stack dynamically linked.
+RUN mkdir /opt/codecs && ln -s /usr/lib/x86_64-linux-gnu/libx264.a /usr/lib/x86_64-linux-gnu/libx265.a \
+      /usr/lib/x86_64-linux-gnu/libnuma.a /usr/lib/x86_64-linux-gnu/libfdk-aac.a \
+      /usr/lib/x86_64-linux-gnu/libopus.a /usr/lib/x86_64-linux-gnu/libspeex.a /opt/codecs/
+
+COPY --chmod=755 build-ffmpeg /build-ffmpeg
+WORKDIR /build
+CMD ["/build-ffmpeg", "--build", "--enable-gpl-and-non-free", "--enable-qsv"]

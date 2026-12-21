@@ -13,13 +13,13 @@
 
 ffmpeg-for-homebridge provides prebuilt, static FFmpeg binaries for a range of platforms and architectures and is purpose-built for [Homebridge](https://homebridge.io). Think of it as a reliable FFmpeg you can bundle with your plugins to get predictable behavior across environments without asking users to install anything extra.
 
-This isn’t a kitchen-sink FFmpeg build. Instead, it focuses on the essentials Homebridge camera plugins actually need — SRTP, AAC-ELD, H.264 transcoding, and a few other critical pieces of plumbing — so you can spend your time building great HomeKit experiences rather than wrangling dependencies. We also provide pragmatic hardware acceleration support where it can be compiled in statically (V4L2M2M on Linux, VideoToolbox on macOS, and QSV on Windows only). If you need broader or more advanced hardware acceleration, or the full spectrum of FFmpeg libraries and experimental options, a rich FFmpeg distribution like [Jellyfin's FFmpeg distribution](https://repo.jellyfin.org/?path=/ffmpeg) will serve you better. If you’re aiming for a solid, cross-platform baseline that “just works” with HomeKit, this package is for you.
+This isn’t a kitchen-sink FFmpeg build. Instead, it focuses on the essentials Homebridge camera plugins actually need — SRTP, AAC-ELD, H.264 transcoding, and a few other critical pieces of plumbing — so you can spend your time building great HomeKit experiences rather than wrangling dependencies. We also provide pragmatic hardware acceleration support where it can be compiled in statically (V4L2M2M on Linux, VideoToolbox on macOS, and QSV on Windows). If you need broader or more advanced hardware acceleration, or the full spectrum of FFmpeg libraries and experimental options, a rich FFmpeg distribution like [Jellyfin's FFmpeg distribution](https://repo.jellyfin.org/?path=/ffmpeg) will serve you better. If you’re aiming for a solid, cross-platform baseline that “just works” with HomeKit, this package is for you.
 
 Specifically, we provide:
 
 * Audio support using `libfdk-aac`.
 * Hardware-accelerated encoding support on Apple platforms using `videotoolbox`.
-* Hardware-accelerated encoding support on Intel platforms using `h264_qsv` **(Windows only)**.
+* Hardware-accelerated encoding support on Intel platforms using `h264_qsv` **(Windows binaries and local Ubuntu builds)**.
 * Hardware-accelerated encoding support on Raspberry Pi 4 using `h264_v4l2m2m`.
 
 ## Supported Platforms
@@ -32,7 +32,7 @@ Specifically, we provide:
 | Windows 10 or newer                 | x86_64                         |
 
 > [!IMPORTANT]
-> * **Intel Quick Sync Video is only supported on Windows. If you need QSV or other GPU acceleration capabilities on Linux, we recommend looking at the [Jellyfin FFmpeg distribution](https://repo.jellyfin.org/?path=/ffmpeg) for distribution-specific releases.**
+> * **Prebuilt binaries support Intel Quick Sync Video only on Windows.** For x86_64 Ubuntu, see the [optional local QSV build](#ubuntu-x86_64-with-intel-quick-sync).
 > * **Raspberry Pi 5 is currently unsupported. There are multiple known issues with FFmpeg and Raspberry Pi 5 that will hopefully be addressed by the respective teams in the future.**
 > * Plugins such as `libalsa` that require dynamic runtime loading are incompatible with static builds of FFmpeg and will not be supported.
 > * macOS Tahoe will be the last release that supports Intel Macs. When Apple releases the successor to Tahoe, this package will stop including binaries for macOS on Intel.
@@ -59,9 +59,52 @@ sudo curl -Lf# https://github.com/homebridge/ffmpeg-for-homebridge/releases/late
 
 Download the `ffmpeg.exe` file from the [releases page](https://github.com/homebridge/ffmpeg-for-homebridge/releases/latest).
 
+## Ubuntu x86_64 with Intel Quick Sync
+
+The optional Ubuntu 24.04 builder runs `build-ffmpeg --build --enable-gpl-and-non-free --enable-qsv`. It links the Homebridge codecs (x264, x265, FDK AAC, Opus and Speex) statically and uses the system oneVPL and VA-API libraries for GPU access. The additional codecs in the general static builds are omitted. QSV requires a dynamic loader, so `--full-static` is incompatible with this option.
+
+From the repository root, use Docker to build a private copy:
+
+```bash
+docker build --platform linux/amd64 -f Dockerfile.ubuntu -t homebridge-ffmpeg-qsv .
+mkdir -p build/ubuntu
+docker run --rm --platform linux/amd64 -v "$PWD/build/ubuntu:/build" homebridge-ffmpeg-qsv
+```
+
+The executable is `build/ubuntu/workspace/bin/ffmpeg`. The optional Ubuntu target in **Build FFmpeg binaries** also compiles, tests and packages it as `ffmpeg-ubuntu-x86_64.tar.gz`. The workflow leaves this archive on the runner because [FFmpeg marks this codec combination as non-redistributable](https://ffmpeg.org/doxygen/8.0/md_LICENSE.html). The npm installer continues to use the static Linux binaries.
+
+### Running in Homebridge Docker
+
+For Ubuntu 24.04 or 26.04 on x86_64, build a local image from your usual Homebridge image. This example assumes a recent Intel GPU supported by the oneVPL GPU runtime. Driver requirements vary by GPU generation.
+
+```dockerfile
+FROM homebridge/homebridge:latest
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libvpl2 libva2 libva-drm2 libdrm2 libstdc++6 libssl3t64 zlib1g \
+    libmfx-gen1.2 intel-media-va-driver-non-free && rm -rf /var/lib/apt/lists/*
+COPY --chmod=755 ffmpeg /opt/ffmpeg-qsv/bin/ffmpeg
+```
+
+Place this Dockerfile and the locally built `ffmpeg` in a directory named `homebridge-qsv` next to your Compose file. Replace the existing service's `image:` entry with a local build, retaining its other settings and volumes. For example, add these fields under the service:
+
+```yaml
+build: ./homebridge-qsv
+devices:
+  - /dev/dri/renderD128:/dev/dri/renderD128
+```
+
+Use the actual render node on the host. Ensure the Homebridge service user has read/write access inside the container. Configure your plugin to use `/opt/ffmpeg-qsv/bin/ffmpeg`, leaving the stock binary available for other plugins. Test inside the container as the service user:
+
+```bash
+/opt/ffmpeg-qsv/bin/ffmpeg -hide_banner -qsv_device /dev/dri/renderD128 -f lavfi -i color=s=320x240:r=15 \
+  -frames:v 1 -vf format=nv12 -c:v h264_qsv -f null -
+```
+
+When updating Homebridge, run `docker compose build --pull homebridge` followed by `docker compose up -d homebridge` (substitute your service name). Rebuild and replace the local executable separately when updating FFmpeg. Keep the same `/homebridge` volume and device mapping. Manual installations in the container's writable layer disappear on replacement. A volume holding the executable alone does not supply its runtime libraries.
+
 ## Build Flags
 
-The current version is based on FFmpeg 8 and built with the following configuration options:
+The standard prebuilt binaries are based on FFmpeg 8 and built with the following configuration options:
 
 ```bash
     # Common to all platforms.
