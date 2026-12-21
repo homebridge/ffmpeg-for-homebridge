@@ -21,6 +21,11 @@ on:
         type: boolean
         default: true
 
+      ubuntu_x86_64:
+        description: "Ubuntu 24.04 (x86_64, Intel QSV, dynamic runtime)"
+        type: boolean
+        default: false
+
       darwin_arm64:
         description: "macOS (Apple Silicon / arm64)"
         type: boolean
@@ -98,6 +103,18 @@ jobs:
               "TARGETPLATFORM": "linux/x86_64"
             },
 
+            "ubuntu-x86_64": {
+
+              "name": "ubuntu-x86_64",
+              "os": "ubuntu-latest",
+              "BASE_IMAGE": "ubuntu:24.04",
+              "BUILDPLATFORM": "linux/amd64",
+              "DOCKERFILE": "ubuntu",
+              "TARGET_ARCH": "x86_64",
+              "TARGET_OS": "ubuntu",
+              "TARGETPLATFORM": "linux/amd64"
+            },
+
             "darwin-arm64": {
 
               "name": "darwin-arm64",
@@ -137,6 +154,7 @@ jobs:
           [[ "${{ github.event.inputs.alpine_aarch64 }}"  == 'true' ]] && add_unique alpine-aarch64
           [[ "${{ github.event.inputs.alpine_arm32v7 }}" == 'true' ]] && add_unique alpine-arm32v7
           [[ "${{ github.event.inputs.alpine_x86_64 }}"  == 'true' ]] && add_unique alpine-x86_64
+          [[ "${{ github.event.inputs.ubuntu_x86_64 }}"  == 'true' ]] && add_unique ubuntu-x86_64
           [[ "${{ github.event.inputs.darwin_arm64 }}"   == 'true' ]] && add_unique darwin-arm64
           [[ "${{ github.event.inputs.darwin_x86_64 }}"  == 'true' ]] && add_unique darwin-x86_64
           [[ "${{ github.event.inputs.windows_x86_64 }}" == 'true' ]] && add_unique windows-x86_64
@@ -162,9 +180,10 @@ jobs:
     name: "Build FFmpeg"
     needs: plan
     runs-on: ${{ matrix.os }}
-    continue-on-error: true
+    continue-on-error: ${{ matrix.DOCKERFILE != 'ubuntu' }}
 
     strategy:
+      fail-fast: false
 
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -174,7 +193,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: "Caching workspace (Linux)."
-        if: runner.os == 'Linux' && matrix.DOCKERFILE != 'windows'
+        if: runner.os == 'Linux' && matrix.DOCKERFILE == 'linux'
         id: cache-linux
         uses: actions/cache@v6
         with:
@@ -223,7 +242,7 @@ jobs:
           # Start the build environment for our requested target.
           docker run --rm --platform=${{ matrix.TARGETPLATFORM }} \
             -e EXTRA_VERSION="homebridge-${{ (matrix.TARGET_OS && matrix.TARGET_ARCH && format('{0}-{1}', matrix.TARGET_OS, matrix.TARGET_ARCH)) ||
-              matrix.name }}-static" \
+              matrix.name }}-${{ matrix.DOCKERFILE == 'ubuntu' && 'qsv' || 'static' }}" \
             -e FFMPEG_VERSION=${{ env.FFMPEG_VERSION }} \
             -e TARGET_OS=${{ matrix.TARGET_OS }} \
             -e TARGET_ARCH=${{ matrix.TARGET_ARCH }} \
@@ -232,6 +251,28 @@ jobs:
 
           # Fix any permissions issues that may have arisen due to containerization.
           sudo chown -R "$USER":"$USER" build
+
+      # Test without a GPU or any of the compiler image's development packages.
+      - name: "Ubuntu: check runtime dependencies, encoders and software fallback."
+        if: matrix.DOCKERFILE == 'ubuntu'
+        run: |
+          set -euo pipefail
+          for release in 24.04 26.04; do
+            docker run --rm -v "$PWD/build/workspace/bin/ffmpeg:/usr/local/bin/ffmpeg:ro" "ubuntu:$release" bash -ec '
+              apt-get update -qq
+              apt-get install -y --no-install-recommends libvpl2 libva2 libva-drm2 libdrm2 libstdc++6 libssl3t64 zlib1g
+              encoders=$(ffmpeg -hide_banner -encoders)
+              for codec in h264_qsv hevc_qsv h264_vaapi hevc_vaapi libx264 libx265 libfdk_aac libopus libspeex; do
+                grep -w "$codec" <<< "$encoders"
+              done
+              protocols=$(ffmpeg -hide_banner -protocols)
+              grep -w srtp <<< "$protocols"
+              ffmpeg -v error -f lavfi -i color=s=320x240:r=15 -frames:v 1 -c:v libx264 -f h264 /tmp/test.h264
+              test -s /tmp/test.h264
+              ffmpeg -v error -f lavfi -i sine=r=16000 -frames:a 4 -c:a libfdk_aac -profile:a aac_eld \
+                -frame_length 480 -flags +global_header -b:a 24k -f null -
+            '
+          done
 
       # Build macOS binaries.
       - name: "macOS: building FFmpeg."
@@ -268,8 +309,9 @@ jobs:
           # Copy the binary we're looking for and we are done.
           cp build/ffmpeg.exe .
 
-      # Upload the packaged asset as an artifact.
+      # Keep the new nonfree Ubuntu build local to the runner.
       - name: "Uploading the packaged asset."
+        if: matrix.DOCKERFILE != 'ubuntu'
         uses: actions/upload-artifact@v7
         with:
           name: ffmpeg-${{ matrix.name }}
