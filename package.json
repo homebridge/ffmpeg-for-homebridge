@@ -37,8 +37,5 @@
     "h264_qsv",
     "h264_v4l2m2m",
     "videotoolbox"
-  ],
-  "dependencies": {
-    "tar": "^8.0.2"
-  }
+  ]
 }

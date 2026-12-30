@@ -10,8 +10,8 @@ const path = require("node:path");
 const https = require("node:https");
 const { URL } = require("node:url");
 const child_process = require("node:child_process");
-
-const tar = require("tar");
+const zlib = require("node:zlib");
+const { pipeline } = require("node:stream");
 
 // Retry a failed download up to this many times before giving up (3 total attempts: initial + 2 retries).
 const DOWNLOAD_RETRY_ATTEMPTS = 2;
@@ -32,8 +32,27 @@ const TEMP_DOWNLOAD_FILENAME = ".download";
 const FFMPEG_BINARY_NAME_UNIX = "ffmpeg";
 const FFMPEG_BINARY_NAME_WINDOWS = "ffmpeg.exe";
 
-// The tar.gz archives nest FFmpeg four directories deep at usr/local/bin/ffmpeg, so we strip these path components during extraction.
-const TAR_STRIP_COMPONENTS = 4;
+// Where FFmpeg lives inside the tar.gz archives.
+const FFMPEG_ARCHIVE_PATH = "usr/local/bin/ffmpeg";
+
+// A tar archive is a series of 512-byte blocks: a header block describing each entry, followed by the entry's contents padded out to a whole number of blocks.
+const TAR_BLOCK_SIZE = 512;
+
+// Where the header fields we read sit within a header block, as the tar format defines them. Text fields are NUL-terminated and numeric fields are octal text.
+const TAR_HEADER_MAGIC = Object.freeze({ length: 5, offset: 257 });
+const TAR_HEADER_NAME = Object.freeze({ length: 100, offset: 0 });
+const TAR_HEADER_SIZE = Object.freeze({ length: 12, offset: 124 });
+const TAR_HEADER_TYPE_OFFSET = 156;
+
+// Every header in our archives carries this marker, which lets us tell a tar archive from anything else that happens to decompress cleanly.
+const TAR_MAGIC = "ustar";
+
+// The header type value that marks a regular file: the character "0".
+const TAR_TYPE_REGULAR_FILE = 0x30;
+
+// How much of the archive we read and decompress at a time. Larger buffers mean fewer passes through the decompressor and fewer, larger writes to disk, which makes
+// extraction markedly faster than Node's default buffer sizes do.
+const EXTRACT_BUFFER_SIZE = 256 * 1024;
 
 const EXECUTABLE_PERMISSIONS = 0o755;
 const HTTP_STATUS_OK = 200;
@@ -316,6 +335,122 @@ async function downloadFfmpeg(downloadUrl, ffmpegDownloadPath, retries = DOWNLOA
 }
 
 /**
+ * Reads a text field from a tar header block.
+ *
+ * @param {Buffer} header - The header block to read from.
+ * @param {{ length: number, offset: number }} field - Where the field sits within the block.
+ * @returns {string} The field's contents, up to its NUL terminator when it has one.
+ */
+function tarField(header, { length, offset }) {
+
+  const field = header.subarray(offset, offset + length);
+  const end = field.indexOf(0);
+
+  return field.toString("latin1", 0, (end === -1) ? length : end);
+}
+
+/**
+ * Extracts the FFmpeg binary from one of our tar.gz archives using Node's own gzip support, streaming it to disk so memory use stays flat no matter how large the
+ * binary is. We understand only as much of the tar format as our archives use: we look for the one file we package and write it where the caller asks...nothing in
+ * the archive ever decides where a file lands.
+ *
+ * @param {string} archivePath - The tar.gz archive to read.
+ * @param {string} outputPath - The file path to write the FFmpeg binary to.
+ * @returns {Promise<void>} Resolves once the binary has been written in full. Rejects if the archive is corrupt, cut short, or does not contain FFmpeg.
+ */
+async function extractFfmpeg(archivePath, outputPath) {
+
+  const archive = fs.createReadStream(archivePath, { highWaterMark: EXTRACT_BUFFER_SIZE });
+  const gunzip = zlib.createGunzip({ chunkSize: EXTRACT_BUFFER_SIZE });
+  const header = Buffer.alloc(TAR_BLOCK_SIZE);
+
+  let ended = false;
+  let entryRemaining = 0;
+  let fileRemaining = 0;
+  let headerLength = 0;
+  let output;
+
+  // We have pipeline tie the streams together, which tears them all down when any one fails, and we read the result by iterating over it ourselves. An error raised
+  // while iterating then reaches our caller as itself...were pipeline to run the iteration, it could report the teardown that follows in the error's place. We
+  // ignore pipeline's completion callback because anything it alone would report comes after the contents have been read and verified.
+  pipeline(archive, gunzip, () => {});
+
+  try {
+
+    for await(let chunk of gunzip) {
+
+      // Once we reach the end of the archive only padding follows. We still read it rather than stopping...that lets the gzip stream run to its end and verify its
+      // checksum over everything we extracted.
+      while(!ended && chunk.length) {
+
+        // We're inside an entry...write its contents if it's FFmpeg, and move past it and its padding either way.
+        if(entryRemaining) {
+
+          const consumed = Math.min(entryRemaining, chunk.length);
+          const written = Math.min(fileRemaining, consumed);
+
+          if(written) {
+
+            await output.writeFile(chunk.subarray(0, written));
+            fileRemaining -= written;
+          }
+
+          entryRemaining -= consumed;
+          chunk = chunk.subarray(consumed);
+
+          continue;
+        }
+
+        // We're between entries...gather the next header block, which can arrive split across chunks.
+        const copied = chunk.copy(header, headerLength, 0, TAR_BLOCK_SIZE - headerLength);
+
+        headerLength += copied;
+        chunk = chunk.subarray(copied);
+
+        if(headerLength < TAR_BLOCK_SIZE) {
+
+          continue;
+        }
+
+        headerLength = 0;
+
+        // A block of zeros marks the end of the archive.
+        if(header.every((byte) => byte === 0)) {
+
+          ended = true;
+
+          continue;
+        }
+
+        if(tarField(header, TAR_HEADER_MAGIC) !== TAR_MAGIC) {
+
+          throw new Error("The download is not a valid tar archive.");
+        }
+
+        const size = parseInt(tarField(header, TAR_HEADER_SIZE), 8);
+
+        entryRemaining = Math.ceil(size / TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE;
+
+        // Our archives name their entries relative to the current directory...we set aside a leading "./" before comparing.
+        if(!output && (header[TAR_HEADER_TYPE_OFFSET] === TAR_TYPE_REGULAR_FILE) && (tarField(header, TAR_HEADER_NAME).replace(/^\.\//, "") === FFMPEG_ARCHIVE_PATH)) {
+
+          fileRemaining = size;
+          output = await fs.promises.open(outputPath, "w");
+        }
+      }
+    }
+  } finally {
+
+    await output?.close();
+  }
+
+  if(!output || fileRemaining) {
+
+    throw new Error("The archive does not contain a complete copy of FFmpeg.");
+  }
+}
+
+/**
  * Verifies that the downloaded FFmpeg binary is functional by running a lightweight command. Prevents installing a corrupted or incompatible binary.
  *
  * @param {string} ffmpegTempPath - The path to the FFmpeg binary to test.
@@ -407,32 +542,25 @@ async function install() {
   const ffmpegTempPath = path.resolve(ffmpegCache(), binaryName);
   const ffmpegTargetPath = path.resolve(__dirname, binaryName);
 
-  // Windows downloads are standalone executables...no extraction needed. Unix downloads are tar.gz archives with the binary nested at usr/local/bin/ffmpeg.
+  // Windows downloads are standalone executables...no extraction needed. Unix downloads are tar.gz archives that we extract the FFmpeg binary from.
   if(!isWindows) {
 
     try {
 
-      await tar.x({
-
-        C: ffmpegCache(),
-        file: ffmpegDownloadPath,
-        strip: TAR_STRIP_COMPONENTS
-      });
+      await extractFfmpeg(ffmpegDownloadPath, ffmpegTempPath);
     } catch(e) {
 
       console.error(e);
 
-      // Delete the cached archive since it's likely corrupted, forcing a fresh download on the next attempt.
+      // Discard whatever was extracted, and delete the cached archive since it's likely corrupted, forcing a fresh download on the next attempt.
+      fs.rmSync(ffmpegTempPath, { force: true });
       failGracefully("An error occurred while extracting the downloaded FFmpeg binary.", ffmpegDownloadPath);
     }
 
-    if(fs.existsSync(ffmpegTempPath)) {
-
-      fs.chmodSync(ffmpegTempPath, EXECUTABLE_PERMISSIONS);
-    }
+    fs.chmodSync(ffmpegTempPath, EXECUTABLE_PERMISSIONS);
   } else {
 
-    // Copy rather than move so the cached download survives validation failure, matching Unix behavior where tar.x() reads from the archive without removing it.
+    // Copy rather than move so the cached download survives validation failure, matching Unix behavior where extraction reads the archive without removing it.
     fs.copyFileSync(ffmpegDownloadPath, ffmpegTempPath);
   }
 
@@ -448,7 +576,7 @@ async function install() {
 
   console.log(CONSOLE_COLOR_CYAN + "\nFFmpeg has been downloaded to " + ffmpegTargetPath + "." + CONSOLE_COLOR_RESET);
 
-  // Explicitly exit to prevent lingering HTTPS or tar handles from keeping the event loop alive.
+  // Explicitly exit to prevent lingering HTTPS handles from keeping the event loop alive.
   process.exit(0);
 }
 
