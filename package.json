@@ -15,7 +15,7 @@
     "url": "https://github.com/homebridge/ffmpeg-for-homebridge/issues"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.20"
   },
   "main": "index.js",
   "typings": "index.d.ts",
@@ -37,8 +37,5 @@
     "h264_qsv",
     "h264_v4l2m2m",
     "videotoolbox"
-  ],
-  "dependencies": {
-    "tar": "^8.0.2"
-  }
+  ]
 }

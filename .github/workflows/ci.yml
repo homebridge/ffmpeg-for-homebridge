@@ -23,8 +23,8 @@ jobs:
     # Create the build matrix for all the environments we're validating against.
     strategy:
       matrix:
-        node-version: [ lts/-1, lts/* ]
-        os: [ ubuntu-latest ]
+        node-version: [ lts/-2, lts/-1, lts/* ]
+        os: [ ubuntu-latest, macos-latest ]
 
     # Specify the environments we're going to build in.
     runs-on: ${{ matrix.os }}
@@ -45,6 +45,38 @@ jobs:
           npm run build --if-present
         env:
           CI: true
+
+      # The installer never fails an install...when something goes wrong it says so and exits cleanly, which lets a plugin install without FFmpeg. The step above
+      # therefore passes whether or not FFmpeg arrived, and we check for it here. The installer fetches the release that matches the package version, which exists
+      # only once that version has been released. On a release run that version is the one about to be published, and it must install...on any other run we test
+      # the latest published release instead. We always look to the main repository's releases, since that is where the installer downloads from.
+      - name: Verify the installer delivers a working FFmpeg.
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "release" ]; then
+            version="$(node -p 'require("./package.json").version')"
+          else
+            version="$(gh release view --repo homebridge/ffmpeg-for-homebridge --json tagName --jq .tagName)"
+            version="${version#v}"
+          fi
+
+          echo "Testing the installer against release v$version."
+
+          rm -rf .build ffmpeg
+          npm_package_version="$version" node install.js
+
+          node -e '
+            const ffmpeg = require("./index.js");
+
+            if(!ffmpeg) {
+
+              console.error("The installer did not deliver FFmpeg.");
+              process.exit(1);
+            }
+
+            require("node:child_process").execFileSync(ffmpeg, ["-version"], { stdio: "inherit" });
+          '
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   publish:
     name: 'Publish package'
