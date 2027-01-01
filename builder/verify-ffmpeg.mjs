@@ -55,7 +55,6 @@ import { tmpdir } from "node:os";
 const TARGETS = Object.freeze({
 
   "darwin-arm64": { format: "Mach-O", machine: "arm64", minimumMacOS: "15.0", os: "darwin" },
-  "darwin-x86_64": { format: "Mach-O", machine: "x86_64", minimumMacOS: "15.0", os: "darwin" },
   "linux-aarch64": { format: "ELF", machine: "AArch64", os: "linux" },
   "linux-x86_64": { format: "ELF", machine: "x86-64", os: "linux" },
   "windows-x86_64": { format: "PE32+", machine: "x86-64", os: "windows" }
@@ -1615,7 +1614,7 @@ async function main(args) {
  */
 if(import.meta.main === undefined) {
 
-  console.log("FAIL The checks could not run. They need Node.js 22.18 or a later release of Node.js 22, or Node.js 24.2 or later.");
+  console.log("FAIL The checks could not run. They need Node.js 24.2 or later.");
   process.exitCode = EXIT_FAILED;
 } else if(import.meta.main) {
 

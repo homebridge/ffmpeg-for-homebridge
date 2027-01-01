@@ -139,12 +139,12 @@ bsf hevc_mp4toannexb
 bsf trace_headers
 
 # macOS: VideoToolbox and AudioToolbox.
-encoder aac_at darwin-arm64 darwin-x86_64
-encoder h264_videotoolbox darwin-arm64 darwin-x86_64
-encoder hevc_videotoolbox darwin-arm64 darwin-x86_64
-filter scale_vt darwin-arm64 darwin-x86_64
-hwaccel videotoolbox darwin-arm64 darwin-x86_64
-demuxer avfoundation darwin-arm64 darwin-x86_64
+encoder aac_at darwin-arm64
+encoder h264_videotoolbox darwin-arm64
+encoder hevc_videotoolbox darwin-arm64
+filter scale_vt darwin-arm64
+hwaccel videotoolbox darwin-arm64
+demuxer avfoundation darwin-arm64
 
 # Linux: the V4L2 encoder for the Raspberry Pi 4, and V4L2 capture.
 encoder h264_v4l2m2m linux-aarch64 linux-x86_64

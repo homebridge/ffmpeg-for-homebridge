@@ -15,7 +15,7 @@
     "url": "https://github.com/homebridge/ffmpeg-for-homebridge/issues"
   },
   "engines": {
-    "node": ">=22.20"
+    "node": ">=24.24"
   },
   "main": "index.js",
   "typings": "index.d.ts",

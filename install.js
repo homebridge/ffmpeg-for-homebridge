@@ -23,6 +23,7 @@ const MAX_REDIRECTS = 5;
 const REQUEST_TIMEOUT_MS = 30000;
 
 // Minimum macOS version we support. The value is a Darwin kernel version, not the user-visible macOS number...kernel 24 corresponds to macOS 15 (Sequoia).
+// That release is also stated in builder/build-ffmpeg, in builder/verify-ffmpeg.mjs, and in the build workflow...they all describe the same release and change together.
 const MACOS_MINIMUM_SUPPORTED_VERSION = 24;
 const MACOS_MINIMUM_SUPPORTED_RELEASE = "Sequoia";
 
@@ -93,10 +94,6 @@ function getDownloadFileName() {
 
       switch(process.arch) {
 
-        case "x64":
-
-          return "ffmpeg-darwin-x86_64.tar.gz";
-
         case "arm64":
 
           return "ffmpeg-darwin-arm64.tar.gz";
@@ -115,26 +112,9 @@ function getDownloadFileName() {
 
           return "ffmpeg-alpine-x86_64.tar.gz";
 
-        case "arm":
-
-          return "ffmpeg-alpine-arm32v7.tar.gz";
-
         case "arm64":
 
           return "ffmpeg-alpine-aarch64.tar.gz";
-
-        default:
-
-          return null;
-      }
-
-    case "freebsd":
-
-      switch(process.arch) {
-
-        case "x64":
-
-          return "ffmpeg-freebsd-x86_64.tar.gz";
 
         default:
 

@@ -416,7 +416,6 @@ describe("checkTarget", () => {
   const files = {
 
     "darwin-arm64": machO({ machine: MACHO_ARM64 }),
-    "darwin-x86_64": machO({ machine: MACHO_X64 }),
     "linux-aarch64": elf({ machine: ELF_ARM64 }),
     "linux-x86_64": elf({ machine: ELF_X64 }),
     "windows-x86_64": pe({ imports: ["KERNEL32.dll"] })
@@ -433,35 +432,40 @@ describe("checkTarget", () => {
     });
   }
 
-  for(const [ target, machine ] of [ [ "darwin-arm64", MACHO_ARM64 ], [ "darwin-x86_64", MACHO_X64 ] ]) {
+  for(const [ version, minimum, passed ] of [
 
-    for(const [ version, minimum, passed ] of [
+    [ "9.0", { major: 9 }, true ],
+    [ "14.7", { major: 14, minor: 7 }, true ],
+    [ "15.0", { major: 15 }, true ],
+    [ "15.0.1", { major: 15, patch: 1 }, false ],
+    [ "15.1", { major: 15, minor: 1 }, false ],
+    [ "26.0", { major: 26 }, false ]
+  ]) {
 
-      [ "9.0", { major: 9 }, true ],
-      [ "14.7", { major: 14, minor: 7 }, true ],
-      [ "15.0", { major: 15 }, true ],
-      [ "15.0.1", { major: 15, patch: 1 }, false ],
-      [ "15.1", { major: 15, minor: 1 }, false ],
-      [ "26.0", { major: 26 }, false ]
-    ]) {
+    test("a binary for darwin-arm64 that needs macOS " + version + (passed ? " passes" : " fails"), () => {
 
-      test("a binary for " + target + " that needs macOS " + version + (passed ? " passes" : " fails"), () => {
+      const outcome = checkTarget(readHeader(machO({ commands: [buildVersionCommand(minimum)], machine: MACHO_ARM64 })), "darwin-arm64");
 
-        const outcome = checkTarget(readHeader(machO({ commands: [buildVersionCommand(minimum)], machine })), target);
-
-        assert.equal(outcome.passed, passed);
-        assert.ok(outcome.message.includes("macOS " + version));
-      });
-    }
-
-    test("a binary for " + target + " that states no minimum fails", () => {
-
-      const outcome = checkTarget(readHeader(machO({ commands: [libraryCommand(MACOS_LIBRARY)], machine })), target);
-
-      assert.equal(outcome.passed, false);
-      assert.match(outcome.message, /does not say which macOS it needs/);
+      assert.equal(outcome.passed, passed);
+      assert.ok(outcome.message.includes("macOS " + version));
     });
   }
+
+  test("a binary for darwin-arm64 that states no minimum fails", () => {
+
+    const outcome = checkTarget(readHeader(machO({ commands: [libraryCommand(MACOS_LIBRARY)], machine: MACHO_ARM64 })), "darwin-arm64");
+
+    assert.equal(outcome.passed, false);
+    assert.match(outcome.message, /does not say which macOS it needs/);
+  });
+
+  test("a Mac binary for an Intel processor fails, and the message names that processor", () => {
+
+    const outcome = checkTarget(readHeader(machO({ machine: MACHO_X64 })), "darwin-arm64");
+
+    assert.equal(outcome.passed, false);
+    assert.equal(outcome.message, "The target check found a file in the Mach-O format for x86_64, and darwin-arm64 needs a file in the Mach-O format for arm64.");
+  });
 
   test("a failure says what was found and what was needed", () => {
 
@@ -479,7 +483,6 @@ describe("checkStatic", () => {
   for(const [ target, contained, dependent ] of [
 
     [ "darwin-arm64", machO({ machine: MACHO_ARM64 }), machO({ commands: foreignMac, machine: MACHO_ARM64 }) ],
-    [ "darwin-x86_64", machO({ machine: MACHO_X64 }), machO({ commands: foreignMac, machine: MACHO_X64 }) ],
     [ "linux-aarch64", elf({ machine: ELF_ARM64 }), elf({ interpreter: LINUX_INTERPRETER, machine: ELF_ARM64 }) ],
     [ "linux-x86_64", elf({ machine: ELF_X64 }), elf({ interpreter: LINUX_INTERPRETER, machine: ELF_X64 }) ],
     [ "windows-x86_64", pe({ imports: ["KERNEL32.dll"] }), pe({ imports: ["libx264.dll"] }) ]
@@ -696,14 +699,14 @@ describe("the capabilities file", () => {
 
     test("reads plain and target-scoped lines and skips the rest, with " + ending, () => {
 
-      const lines = [ "# A comment.", "", "encoder libx264", "  ", "hwaccel   qsv  windows-x86_64", "filter scale_vt darwin-arm64 darwin-x86_64",
+      const lines = [ "# A comment.", "", "encoder libx264", "  ", "hwaccel   qsv  windows-x86_64", "demuxer v4l2 linux-aarch64 linux-x86_64",
         "pixel-format libx265:yuv420p10le", "" ];
 
       assert.deepEqual(parseCapabilities(lines.join(separator)), [
 
         { capability: "encoder libx264", targets: [] },
         { capability: "hwaccel qsv", targets: ["windows-x86_64"] },
-        { capability: "filter scale_vt", targets: [ "darwin-arm64", "darwin-x86_64" ] },
+        { capability: "demuxer v4l2", targets: [ "linux-aarch64", "linux-x86_64" ] },
         { capability: "pixel-format libx265:yuv420p10le", targets: [] }
       ]);
     });
@@ -914,6 +917,7 @@ describe("the command line", () => {
     [ "a list to write from the file alone", [ "--binary", "ffmpeg", "--target", "linux-x86_64", "--file-only", "--dump", "list.txt" ] ],
     [ "a version to read from the file alone", [ "--binary", "ffmpeg", "--target", "linux-x86_64", "--file-only", "--ffmpeg-version", "8.0" ] ],
     [ "an unknown target", [ "--binary", "ffmpeg", "--target", "linux-riscv64" ] ],
+    [ "a target for Intel Macs", [ "--binary", "ffmpeg", "--target", "darwin-x86_64" ] ],
     [ "a target that is only a property every object has", [ "--binary", "ffmpeg", "--target", "constructor" ] ]
   ]) {
 
