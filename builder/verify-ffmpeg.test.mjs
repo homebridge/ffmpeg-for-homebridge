@@ -5,8 +5,8 @@
  * Every input here is made up, built from fixed bytes and short excerpts of text...no test runs FFmpeg. We write offsets and values out as the formats define them
  * rather than importing the script's own constants, because a test that shared a wrong constant with the script would agree with it.
  */
-import { checkStatic, checkTarget, checkVersion, compareCapabilities, formatDump, judgeBytes, judgeDatagrams, judgeFragmentedMp4, judgeFrames, parseArguments,
-  parseCapabilities, parseList, parsePixelFormats, readHeader, requiredCapabilities } from "./verify-ffmpeg.mjs";
+import { checkStatic, checkTarget, checkVersion, compareCapabilities, formatDump, judgeBytes, judgeDatagrams, judgeFragmentedMp4, judgeFrames, judgeOpusClock,
+  parseArguments, parseCapabilities, parseList, parsePixelFormats, predatesOpusClock, readHeader, requiredCapabilities } from "./verify-ffmpeg.mjs";
 import { describe, test } from "node:test";
 import { isAbsolute, join, resolve } from "node:path";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -212,11 +212,16 @@ function box(type, payload = "", size = 8 + payload.length) {
 }
 
 /**
- * Builds a packet with a given second byte, which is all of it that anything here reads.
+ * Builds a packet with a given second byte, and with the sequence number and the timestamp that the clock of a stream is read from.
  */
-function packet(second) {
+function packet(second, { sequenceNumber = 1, timestamp = 0 } = {}) {
 
-  return Buffer.from([ 0x80, second, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1 ]);
+  const bytes = Buffer.from([ 0x80, second, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 ]);
+
+  bytes.writeUInt16BE(sequenceNumber, 2);
+  bytes.writeUInt32BE(timestamp, 4);
+
+  return bytes;
 }
 
 /**
@@ -607,6 +612,29 @@ describe("checkVersion", () => {
   });
 });
 
+describe("predatesOpusClock", () => {
+
+  for(const [ version, earlier ] of [
+
+    [ "8.0", true ], [ "9.0", true ], [ "9.1", false ], [ "9.1.1", false ], [ "10.0", false ], [ "N-120000-gabcdef", false ], [ "n8.0-12-gabcdef", false ]
+  ]) {
+
+    for(const printed of [ version, version + "-example" ]) {
+
+      test("FFmpeg " + printed + (earlier ? " is from before the option" : " is not from before the option"), () => {
+
+        assert.equal(predatesOpusClock("ffmpeg version " + printed + " Copyright (c) 2000-2025 the FFmpeg developers\n"), earlier);
+      });
+    }
+  }
+
+  test("text with no version in it is not from before the option", () => {
+
+    assert.equal(predatesOpusClock(""), false);
+    assert.equal(predatesOpusClock("8.0\nffmpeg version 8.0 Copyright (c) 2000-2025\n"), false);
+  });
+});
+
 describe("parseList", () => {
 
   const codecs = [
@@ -888,6 +916,44 @@ describe("judgeDatagrams", () => {
   });
 });
 
+describe("judgeOpusClock", () => {
+
+  const right = "sent audio whose RTP clock moved by 320 at ";
+
+  // A packet of the stream. A frame of 20 ms moves a clock that counts at 16 kHz by 320.
+  const audio = (sequenceNumber, timestamp) => packet(110, { sequenceNumber, timestamp });
+
+  // A sender report and a packet of the other stream. Each has the sequence number before the first one we use, where reading it as audio would show as a wrong step.
+  const report = packet(200, { sequenceNumber: 6 });
+  const video = packet(99, { sequenceNumber: 6 });
+
+  for(const [ name, datagrams, passed, found ] of [
+
+    [ "steps that are all right", [ audio(7, 1000), audio(8, 1320), audio(9, 1640) ], true, right + "each of the 2 steps we read" ],
+    [ "right steps, with packets of other types among them", [ report, audio(7, 1000), video, audio(8, 1320) ], true, right + "the 1 step we read" ],
+    [ "one wrong step", [ audio(7, 1000), audio(8, 1320), audio(9, 2280), audio(10, 2600) ], false,
+      "its RTP clock moved by 960 from one packet to the next, and we expected 320" ],
+    [ "a clock that stands still", [ audio(7, 1000), audio(8, 1000) ], false, "its RTP clock moved by 0 from one packet to the next, and we expected 320" ],
+    [ "a sequence number that wraps", [ audio(65535, 1000), audio(0, 1320) ], true, right + "the 1 step we read" ],
+    [ "a timestamp that wraps", [ audio(7, 4294967200), audio(8, 224) ], true, right + "the 1 step we read" ],
+    [ "a lost packet between two right steps", [ audio(7, 1000), audio(8, 1320), audio(10, 1960), audio(11, 2280) ], true, right + "each of the 2 steps we read" ],
+    [ "two packets in the wrong order", [ audio(8, 1320), audio(7, 1000) ], true, right + "the 1 step we read" ],
+    [ "no packet", [], false, "no packet arrived for audio" ],
+    [ "one packet", [audio(7, 1000)], false, "no packet of audio arrived along with the one that follows it" ],
+    [ "a report alone", [report], false, "the only packet that arrived for audio did not carry audio" ],
+    [ "the other stream's payload type", [ video, packet(99, { sequenceNumber: 7, timestamp: 320 }) ], false,
+      "none of the 2 packets that arrived for audio carried audio" ],
+    [ "a packet that ends inside its timestamp", [ audio(7, 1000), audio(8, 1320), audio(9, 1640).subarray(0, 7) ], false,
+      "a packet of audio is too short to hold a timestamp" ]
+  ]) {
+
+    test("a stream with " + name + (passed ? " passes" : " fails"), () => {
+
+      assert.deepEqual(judgeOpusClock({ datagrams, name: "audio", payloadType: 110 }), { found, passed });
+    });
+  }
+});
+
 describe("the command line", () => {
 
   test("makes relative paths absolute", () => {
@@ -1028,6 +1094,7 @@ describe("a whole run on a program that is not FFmpeg", () => {
       "FAIL The hevc-opus command failed because FFmpeg exited with code 9.",
       "FAIL The talkback-decode command did not run because it decodes the clip of the recording command, and that command failed.",
       "FAIL The srtp-live-view command failed because FFmpeg exited with code 9.",
+      "FAIL The opus-clock command failed because FFmpeg exited with code 9.",
       "FAIL The h264-decode command did not run because it decodes the clip of the recording command, and that command failed.",
       "FAIL The hevc-decode command did not run because it decodes the clip of the hevc-opus command, and that command failed.",
       "FAIL The https-read command failed because FFmpeg exited with code 9."

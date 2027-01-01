@@ -14,8 +14,9 @@
  * Usage: node builder/verify-ffmpeg.mjs --binary <path> --target <target> [--ffmpeg-version <version>] [--dump <file>]
  *        node builder/verify-ffmpeg.mjs --binary <path> --target <target> --file-only
  *
- * Every check prints a line that opens with PASS or FAIL. With --file-only a last line opens with SKIP, and says what was not checked. The exit code is 0 when every
- * check that ran passed, 1 when any failed, and 2 when the command line makes no sense.
+ * Every check prints a line that opens with PASS or FAIL. A line that opens with SKIP says what was not checked, and why. With --file-only that is the last line. In the
+ * whole check it is the line of a command that needs an option our builds add to FFmpeg, when the binary is an FFmpeg earlier than the first that we build with that
+ * option. The exit code is 0 when every check that ran passed, 1 when any failed, and 2 when the command line makes no sense.
  */
 import { join, resolve } from "node:path";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -203,11 +204,14 @@ const PACKET_WAIT_MS = 1000;
 const PACKET_POLL_MS = 20;
 
 /* The arguments our commands are made of. They are the ones Homebridge camera plugins give FFmpeg for the same jobs, in the same order, with generated video and audio
- * standing in for a camera. FFmpeg refuses an option when nothing in the build declares it, which means that running these proves more than that the encoders exist.
+ * standing in for a camera. An option that our builds add to FFmpeg is among them too, as a plugin that uses it would give it. FFmpeg refuses an option when nothing in
+ * the build declares it, which means that running these proves more than that the encoders exist.
  */
 const COMMON_ARGS = Object.freeze([ "-hide_banner", "-nostats" ]);
 
-const GENERATED_INPUT_ARGS = Object.freeze([ "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000" ]);
+const GENERATED_AUDIO_ARGS = Object.freeze([ "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000" ]);
+
+const GENERATED_INPUT_ARGS = Object.freeze([ "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30", ...GENERATED_AUDIO_ARGS ]);
 
 const FRAME_TIMING_ARGS = Object.freeze([ "-fps_mode", "passthrough", "-enc_time_base:v", "filter" ]);
 
@@ -231,6 +235,10 @@ const FRAGMENTED_MP4_ARGS = Object.freeze([
 
 const FDK_AAC_ARGS = Object.freeze([ "-codec:a", "libfdk_aac", "-afterburner", "1" ]);
 
+// Opus, up to the rate it is coded at.
+const OPUS_FRAME_MS = 20;
+const OPUS_ARGS = Object.freeze([ "-codec:a", "libopus", "-application", "lowdelay", "-frame_duration", String(OPUS_FRAME_MS), "-b:a", "32k", "-ac", "1" ]);
+
 // What a plugin runs at startup to learn whether a kind of hardware acceleration works. The plugin names that kind with -hwaccel, which we leave out...a machine without
 // the hardware fails that by design.
 const HARDWARE_PROBE_ARGS = Object.freeze([
@@ -249,7 +257,7 @@ const RECORDING_ARGS = Object.freeze([
 const HEVC_OPUS_ARGS = Object.freeze([
 
   ...COMMON_ARGS, ...GENERATED_INPUT_ARGS, "-t", "2", "-map", "0:v:0", ...HEVC_ARGS, ...FRAGMENTED_MP4_ARGS,
-  "-map", "1:a:0", "-codec:a", "libopus", "-application", "lowdelay", "-frame_duration", "20", "-b:a", "32k", "-ac", "1", "-ar", "48000", "-f", "mp4", "pipe:1"
+  "-map", "1:a:0", ...OPUS_ARGS, "-ar", "48000", "-f", "mp4", "pipe:1"
 ]);
 
 // The frames a decode writes. They are small, because all we do with them is count them. In this pixel format, a pixel takes 12 bits.
@@ -281,9 +289,30 @@ const LIVE_VIEW_ARGS = Object.freeze([
 // The streams of a live view, each with the RTP payload type HomeKit usually asks for. A plugin lets a view go on without its audio, never without its video.
 const LIVE_VIEW_STREAMS = Object.freeze([
 
-  { name: "video", packetSize: 1200, payloadType: 99, select: "select=v", ssrc: 1 },
-  { name: "audio", packetSize: 384, payloadType: 110, select: "select=a:onfail=ignore", ssrc: 2 }
+  { name: "video", options: "select=v", packetSize: 1200, payloadType: 99, ssrc: 1 },
+  { name: "audio", options: "select=a:onfail=ignore", packetSize: 384, payloadType: 110, ssrc: 2 }
 ]);
+
+/* The RTP clock of an Opus stream. HomeKit expects it to count at the sample rate that it asked for, and FFmpeg counts it at 48000 whatever the audio is coded at, as
+ * RFC 7587 says. Our builds add the option opus_clock_rate to FFmpeg's RTP output to set that rate. We code audio at a rate HomeKit asks for, set the clock to the same
+ * one, and read from the packets how far the clock moves for each frame of audio.
+ */
+const OPUS_CLOCK_RATE = 16000;
+const OPUS_CLOCK_STEP = (OPUS_CLOCK_RATE * OPUS_FRAME_MS) / 1000;
+
+// The first FFmpeg that we build with that option. A binary of an earlier one does not have it, and that is no fault in the binary.
+const OPUS_CLOCK_FIRST_VERSION = "9.1";
+
+// Audio alone, up to the sink its packets go to.
+const OPUS_CLOCK_ARGS = Object.freeze([
+
+  ...COMMON_ARGS, ...GENERATED_AUDIO_ARGS, "-t", "2", "-map", "0:a:0", ...OPUS_ARGS, "-ar", String(OPUS_CLOCK_RATE), "-f", "tee"
+]);
+
+const OPUS_CLOCK_STREAMS = Object.freeze([{ name: "audio", options: "select=a:opus_clock_rate=" + OPUS_CLOCK_RATE, packetSize: 384, payloadType: 110, ssrc: 1 }]);
+
+// Where the counters in an RTP packet's header sit, as the protocol defines them: a sequence number of 16 bits and a timestamp of 32. SRTP leaves both in the clear.
+const RTP_HEADER = Object.freeze({ sequenceNumber: 2, timestamp: 4 });
 
 // The SRTP suite we encrypt with, and the length it fixes for the key and salt FFmpeg takes as one value: 16 bytes of key and 14 of salt.
 const SRTP_KEY_AND_SALT_LENGTH = 30;
@@ -763,6 +792,34 @@ export function checkStatic(header, target) {
 }
 
 /**
+ * Finds the version in what FFmpeg printed when asked for it, along with whatever suffix its build added.
+ *
+ * @param {string} text - What FFmpeg printed.
+ * @returns {string|undefined} The version, or undefined when there is none.
+ */
+function readVersion(text) {
+
+  return text.match(/^ffmpeg version (.+?) Copyright/)?.[1];
+}
+
+/**
+ * Says whether a binary is an FFmpeg from before the first that we build with the option opus_clock_rate. We go by the number its version opens with, and leave the
+ * rest of it alone. A version that opens with no number, or that we can't read, says nothing about its age, and we then answer no...the command that needs the option
+ * runs, and shows whether the binary has it.
+ *
+ * We never ask the binary whether it lists the option. That would excuse one that we built without it by mistake, which is the one that has to fail.
+ *
+ * @param {string} text - What FFmpeg printed when asked for its version.
+ * @returns {boolean} True if the binary is from before the option.
+ */
+export function predatesOpusClock(text) {
+
+  const number = readVersion(text)?.match(/^\d+(?:\.\d+)*/)?.[0];
+
+  return (number !== undefined) && isLaterVersion(OPUS_CLOCK_FIRST_VERSION, number);
+}
+
+/**
  * Checks the version a binary reports. Our builds add their own suffix after a hyphen, and a version matches with or without one.
  *
  * @param {string} text - What FFmpeg printed when asked for its version.
@@ -771,7 +828,7 @@ export function checkStatic(header, target) {
  */
 export function checkVersion(text, expected) {
 
-  const version = text.match(/^ffmpeg version (.+?) Copyright/)?.[1];
+  const version = readVersion(text);
 
   if(!version) {
 
@@ -1098,7 +1155,19 @@ export function judgeFrames(output) {
 }
 
 /**
- * Words why a live view's stream counts as silent, when no packet of its own type arrived for it.
+ * Picks out the packets of a stream's own type. The low seven bits of an RTP packet's second byte are its payload type. FFmpeg also sends RTCP reports to the same
+ * port, and those bits of a report read as a type that none of our streams has.
+ *
+ * @param {{ datagrams: Buffer[], payloadType: number }} stream - The stream, with what arrived for it.
+ * @returns {Buffer[]} The packets, in the order they arrived.
+ */
+function ownPackets({ datagrams, payloadType }) {
+
+  return datagrams.filter((datagram) => (datagram[1] & 0x7f) === payloadType);
+}
+
+/**
+ * Words why a stream counts as silent, when no packet of its own type arrived for it.
  *
  * @param {{ name: string, total: number }} stream - The stream, with how many packets of any type arrived for it.
  * @returns {string} The words, to follow "because" in a sentence.
@@ -1125,21 +1194,15 @@ function describeSilence({ name, total }) {
 }
 
 /**
- * Judges the packets that reached us from a live view. The low seven bits of an RTP packet's second byte are its payload type, and we ask for a packet of the stream's
- * own type because FFmpeg sends an RTCP report to the same port before any media...a report alone would mean that no media ever arrived. This says that the packets
- * were delivered, and nothing about whether they were encrypted.
+ * Judges the packets that reached us from a live view. We ask for a packet of the stream's own type because FFmpeg sends an RTCP report to the same port before any
+ * media...a report alone would mean that no media ever arrived. This says that the packets were delivered, and nothing about whether they were encrypted.
  *
  * @param {{ datagrams: Buffer[], name: string, payloadType: number }[]} streams - The streams, with what arrived for each one.
  * @returns {{ found: string, passed: boolean }} The verdict, worded as judgeFragmentedMp4 words its own.
  */
 export function judgeDatagrams(streams) {
 
-  const counts = streams.map(({ datagrams, name, payloadType }) => ({
-
-    media: datagrams.filter((datagram) => (datagram[1] & 0x7f) === payloadType).length,
-    name,
-    total: datagrams.length
-  }));
+  const counts = streams.map(({ datagrams, name, payloadType }) => ({ media: ownPackets({ datagrams, payloadType }).length, name, total: datagrams.length }));
 
   const silent = counts.filter(({ media }) => !media);
 
@@ -1149,6 +1212,59 @@ export function judgeDatagrams(streams) {
   }
 
   return { found: "sent packets that arrived: " + counts.map(({ media, name }) => media + " of " + name).join(" and "), passed: true };
+}
+
+/**
+ * Judges the RTP clock of an Opus stream, by how far it moves from one packet to the next. Each packet holds one frame of audio, and the clock must move by that frame's
+ * length at the rate we asked for.
+ *
+ * Packets can arrive in any order, and some not at all. We pair them by their sequence numbers, which leaves out a step where a packet is missing rather than reading
+ * across the gap. Both the sequence number and the timestamp start anywhere and wrap.
+ *
+ * @param {{ datagrams: Buffer[], name: string, payloadType: number }} stream - The stream, with what arrived for it.
+ * @returns {{ found: string, passed: boolean }} The verdict, worded as judgeFragmentedMp4 words its own.
+ */
+export function judgeOpusClock({ datagrams, name, payloadType }) {
+
+  const packets = ownPackets({ datagrams, payloadType });
+
+  if(!packets.length) {
+
+    return { found: describeSilence({ name, total: datagrams.length }), passed: false };
+  }
+
+  if(packets.some((packet) => packet.length < (RTP_HEADER.timestamp + 4))) {
+
+    return { found: "a packet of " + name + " is too short to hold a timestamp", passed: false };
+  }
+
+  const timestamps = new Map(packets.map((packet) => [ packet.readUInt16BE(RTP_HEADER.sequenceNumber), packet.readUInt32BE(RTP_HEADER.timestamp) ]));
+
+  const steps = [...timestamps].flatMap(([ sequenceNumber, timestamp ]) => {
+
+    const next = timestamps.get((sequenceNumber + 1) & 0xffff);
+
+    return (next === undefined) ? [] : [(next - timestamp) >>> 0];
+  });
+
+  if(!steps.length) {
+
+    return { found: "no packet of " + name + " arrived along with the one that follows it", passed: false };
+  }
+
+  const wrong = steps.find((step) => step !== OPUS_CLOCK_STEP);
+
+  if(wrong !== undefined) {
+
+    return { found: "its RTP clock moved by " + wrong + " from one packet to the next, and we expected " + OPUS_CLOCK_STEP, passed: false };
+  }
+
+  return {
+
+    found: "sent " + name + " whose RTP clock moved by " + OPUS_CLOCK_STEP + " at " + ((steps.length === 1) ? "the 1 step" : ("each of the " + steps.length + " steps")) +
+      " we read",
+    passed: true
+  };
 }
 
 /**
@@ -1174,7 +1290,7 @@ function describeFailure({ code, killed, signal }) {
 }
 
 /**
- * Runs FFmpeg without blocking, which is what lets a live view's packets reach us while it runs. The arguments go straight to the operating system, never through a
+ * Runs FFmpeg without blocking, which is what lets the packets it sends reach us while it runs. The arguments go straight to the operating system, never through a
  * shell.
  *
  * @param {string} binary - The path to FFmpeg.
@@ -1363,71 +1479,84 @@ async function checkDecode({ clip, ...command }) {
 }
 
 /**
- * Runs a live view that sends its packets to sockets of our own. The sockets are bound before FFmpeg starts and stay bound until we've judged what they received, which
- * leaves no moment when a packet could find nobody listening.
+ * Runs a command that sends its packets to sockets of our own, over SRTP. The sockets are bound before FFmpeg starts and stay bound until we've judged what they
+ * received, which leaves no moment when a packet could find nobody listening.
  *
- * @param {string} binary - The path to FFmpeg.
+ * @param {Object} options - The command.
+ * @param {readonly string[]} options.args - Its arguments, up to the sinks its packets go to.
+ * @param {string} options.binary - The path to FFmpeg.
+ * @param {(received: { datagrams: Buffer[], name: string, payloadType: number }[]) => { found: string, passed: boolean }} options.judge - Judges what arrived for each
+ *   stream.
+ * @param {string} options.name - The command's name.
+ * @param {readonly { name: string, options: string, packetSize: number, payloadType: number, ssrc: number }[]} options.streams - The streams it sends. The options of one
+ *   are what its sink takes beside those that every sink has.
  * @returns {Promise<Outcome>} What the command did.
  */
-async function checkLiveView(binary) {
+async function checkStreams({ args, binary, judge, name, streams }) {
 
-  const streams = LIVE_VIEW_STREAMS.map((stream) => ({ ...stream, datagrams: [], socket: createSocket("udp4") }));
+  return attempt("The " + name + " command", async () => {
 
-  try {
+    const received = streams.map((stream) => ({ ...stream, datagrams: [], socket: createSocket("udp4") }));
 
-    await Promise.all(streams.map(async ({ datagrams, socket }) => {
+    try {
 
-      socket.on("message", (datagram) => datagrams.push(datagram));
-      socket.bind(0, LOOPBACK_ADDRESS);
+      await Promise.all(received.map(async ({ datagrams, socket }) => {
 
-      await once(socket, "listening");
-    }));
+        socket.on("message", (datagram) => datagrams.push(datagram));
+        socket.bind(0, LOOPBACK_ADDRESS);
 
-    const sinks = streams.map(({ packetSize, payloadType, select, socket, ssrc }) => {
+        await once(socket, "listening");
+      }));
 
-      const { port } = socket.address();
+      const sinks = received.map(({ options, packetSize, payloadType, socket, ssrc }) => {
 
-      return "[f=rtp:" + select + ":payload_type=" + payloadType + ":ssrc=" + ssrc + ":flush_packets=1:packetsize=" + packetSize + ":srtp_out_suite=" + SRTP_SUITE +
-        ":srtp_out_params=" + randomBytes(SRTP_KEY_AND_SALT_LENGTH).toString("base64") + "]srtp://" + LOOPBACK_ADDRESS + ":" + port + "?rtcpport=" + port;
-    });
+        const { port } = socket.address();
 
-    return await checkCommand({
+        return "[f=rtp:" + options + ":payload_type=" + payloadType + ":ssrc=" + ssrc + ":flush_packets=1:packetsize=" + packetSize + ":srtp_out_suite=" + SRTP_SUITE +
+          ":srtp_out_params=" + randomBytes(SRTP_KEY_AND_SALT_LENGTH).toString("base64") + "]srtp://" + LOOPBACK_ADDRESS + ":" + port + "?rtcpport=" + port;
+      });
 
-      args: [ ...LIVE_VIEW_ARGS, sinks.join("|") ],
-      binary,
+      return await checkCommand({
 
-      // Packets that FFmpeg sent as it finished can still be waiting for us to read them, and we give those a moment before deciding that a stream sent nothing.
-      judge: async () => {
+        args: [ ...args, sinks.join("|") ],
+        binary,
 
-        const deadline = Date.now() + PACKET_WAIT_MS;
+        // Packets that FFmpeg sent as it finished can still be waiting for us to read them, and we give those a moment before deciding against the stream.
+        judge: async () => {
 
-        while(!judgeDatagrams(streams).passed && (Date.now() < deadline)) {
+          const deadline = Date.now() + PACKET_WAIT_MS;
 
-          await delay(PACKET_POLL_MS);
-        }
+          while(!judge(received).passed && (Date.now() < deadline)) {
 
-        return judgeDatagrams(streams);
-      },
-      name: "srtp-live-view"
-    });
-  } finally {
+            await delay(PACKET_POLL_MS);
+          }
 
-    for(const { socket } of streams) {
+          return judge(received);
+        },
+        name
+      });
+    } finally {
 
-      socket.close();
+      for(const { socket } of received) {
+
+        socket.close();
+      }
     }
-  }
+  });
 }
 
 /**
  * Runs each command a plugin depends on. The clips that some of them write are kept in a temporary directory, because later ones decode them: the low-delay AAC in
  * the recording is how we check what talkback needs, and the video in each clip is how we check that a binary can read what a camera sends. Without that directory none
- * of the commands run, and that is one failure.
+ * of the commands run, and that is one failure. A command that needs an option our builds add to FFmpeg does not run on an FFmpeg earlier than the first that we build
+ * with that option, and we say so in its place.
  *
- * @param {string} binary - The path to FFmpeg.
+ * @param {Object} options - The binary.
+ * @param {string} options.binary - The path to FFmpeg.
+ * @param {string} options.versionText - What FFmpeg printed when asked for its version.
  * @yields {Outcome} What each command did.
  */
-async function *checkCommands(binary) {
+async function *checkCommands({ binary, versionText }) {
 
   let directory;
 
@@ -1466,7 +1595,12 @@ async function *checkCommands(binary) {
       name: "talkback-decode"
     });
 
-    yield await attempt("The srtp-live-view command", async () => checkLiveView(binary));
+    yield await checkStreams({ args: LIVE_VIEW_ARGS, binary, judge: judgeDatagrams, name: "srtp-live-view", streams: LIVE_VIEW_STREAMS });
+
+    const reason = "it needs an option that our builds have from FFmpeg " + OPUS_CLOCK_FIRST_VERSION + " on, and this FFmpeg is earlier";
+
+    yield predatesOpusClock(versionText) ? { message: "The opus-clock command did not run because " + reason + ".", passed: null } :
+      await checkStreams({ args: OPUS_CLOCK_ARGS, binary, judge: ([stream]) => judgeOpusClock(stream), name: "opus-clock", streams: OPUS_CLOCK_STREAMS });
 
     for(const { clip, decoder, name } of [
 
@@ -1548,9 +1682,11 @@ async function *verify({ binary, dump, ffmpegVersion, fileOnly, target }) {
     return;
   }
 
-  yield run.failure ? failedRun("The version check", run.failure, run.stderr) : checkVersion(run.stdout.toString(), ffmpegVersion);
+  const versionText = run.stdout.toString();
+
+  yield run.failure ? failedRun("The version check", run.failure, run.stderr) : checkVersion(versionText, ffmpegVersion);
   yield await attempt("The capabilities check", async () => checkCapabilities({ binary, dump, libraries: header.libraries, target }));
-  yield* checkCommands(binary);
+  yield* checkCommands({ binary, versionText });
 }
 
 /**

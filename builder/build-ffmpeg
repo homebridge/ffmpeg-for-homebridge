@@ -4,8 +4,10 @@
 # build-ffmpeg: Build FFmpeg for one target, from inputs that are all locked and verified.
 #
 # The inputs are FFmpeg itself, the libraries linked into it, and the tools that build them. The versions file beside this script gives each one a version, a checksum
-# and an address. This script gives each one a recipe, and each target a block of settings. A recipe reads those settings and never asks which platform it is on, and
-# it never spells out a version...moving to a new release is an edit to the versions file, and a new target is a new block.
+# and an address. An input whose source we change has a patch beside this script as well, which is named for it, and the versions file gives the checksum of that too.
+# This script gives each input a recipe, and each target a block of settings. A recipe reads those settings and never asks which platform it is on, and it never spells
+# out a version...moving to a new release is an edit to the versions file, along with a patch that fits the release when the input has one, and a new target is a new
+# block.
 #
 # A macOS target builds on the Mac itself. What we use of the machine's own is its compiler, its basic commands, the libraries that are part of its operating system, its
 # Python to run Meson, its Perl to configure OpenSSL, its git to name the commit in the record, and the Node.js that runs the check of the finished binary.
@@ -969,13 +971,73 @@ step() {
 # Finds one fact about the current input in the versions file. A fact the file gives more than once reads the same as one it does not give, because nothing says which
 # of the lines is meant.
 #
-# $1 - The fact's name: version, sha256 or address.
+# $1 - The fact's name: version, sha256, address or patch.
 look_up() {
 
   awk -v name="${INPUT}.$1" '$1 == name { count++; value = $2 } END { if(count == 1) print value }' <<< "${VERSIONS}"
 }
 
-# Reads everything the versions file says about an input, and makes it the current one.
+# Prints the SHA-256 of a file.
+#
+# $1 - The file's path.
+print_checksum() {
+
+  local line
+
+  line="$("${TARGET_CHECKSUM[@]}" "$1")"
+  echo "${line%% *}"
+}
+
+# Finds the current input's patch, and sets PATCH to its path, or to nothing for an input that has none. A patch is a file beside this script and a line in the versions
+# file, and we stop when one is there without the other. Somebody meant the input to be changed, and we would build it as it comes without a word about that.
+#
+# We also stop at a patch whose checksum is not the one in its line. That line is what has an input built again and what the record names, and it speaks for the file only
+# while the two agree. The checksum is compared on the side that builds, because the target names the command that prints it for the system it builds on.
+read_patch() {
+
+  local actual expected lines
+
+  PATCH="${BUILDER}/${INPUT}.patch"
+  lines="$(awk -v name="${INPUT}.patch" '$1 == name' <<< "${VERSIONS}")"
+
+  if [[ -z "${lines}" && ! -f "${PATCH}" ]]; then
+
+    PATCH=""
+
+    return
+  fi
+
+  if [[ -z "${lines}" ]]; then
+
+    stop "There is a patch for ${INPUT}, and the versions file has no line for it: ${PATCH}"
+  fi
+
+  expected="$(look_up patch)"
+
+  if [[ -z "${expected}" ]]; then
+
+    stop "The versions file must give ${INPUT} exactly one patch."
+  fi
+
+  if [[ ! -f "${PATCH}" ]]; then
+
+    stop "The versions file gives ${INPUT} a patch, and there is no such file: ${PATCH}"
+  fi
+
+  if [[ "${SIDE}" == "host" && -n "${TARGET_IMAGE}" ]]; then
+
+    return
+  fi
+
+  actual="$(print_checksum "${PATCH}")"
+
+  if [[ "${actual}" != "${expected}" ]]; then
+
+    stop "The patch of ${INPUT} is not the one we expect. Its checksum is ${actual}, and the versions file says ${expected}."
+  fi
+}
+
+# Reads everything the versions file says about an input, finds its patch when it has one, and makes it the current one.
 #
 # $1 - The input's name.
 read_input() {
@@ -1006,6 +1068,8 @@ read_input() {
 
     stop "The address of ${INPUT} does not carry its version, ${VERSION}: ${ADDRESS}"
   fi
+
+  read_patch
 }
 
 # Downloads the current input's archive, unless an earlier run did, and checks it every time. An archive takes its name only once all of it is here, which keeps a
@@ -1035,8 +1099,7 @@ fetch() {
   fi
 
   step checksum
-  actual="$("${TARGET_CHECKSUM[@]}" "${ARCHIVE}")"
-  actual="${actual%% *}"
+  actual="$(print_checksum "${ARCHIVE}")"
 
   if [[ "${actual}" != "${SHA256}" ]]; then
 
@@ -1062,10 +1125,30 @@ unpack() {
   esac
 }
 
+# Applies the current input's patch, when it has one, to the source we are in. A patch that names a line or a file that the source does not have stops the build, and -N,
+# -F0 and -f keep the patch program from doing something else instead. Without -F0, it can make a change where the lines around it are not the ones the patch names.
+# Without -f, it asks the terminal where a missing file is, and waits for an answer. With neither -N nor -f, the Mac's own takes a change back out of a source that
+# already holds it.
+#
+# We read the patch once more right before we apply it. The download and the unpacking take a while, and a patch that someone changed meanwhile is not the one whose
+# checksum decided this build...a binary made from it would not be the one its record describes.
+apply_patch() {
+
+  read_patch
+
+  if [[ -z "${PATCH}" ]]; then
+
+    return
+  fi
+
+  step patch
+  patch -p1 -N -F0 -f < "${PATCH}"
+}
+
 # Prints everything that decides what a build of the current input produces: the lines the versions file holds for it, for every tool of the target and for the target's
 # image, the recipes of the input and the tools, the compiler, the workspace, what the target adds to the environment, and the text of every other function in this
-# script. What is left out is the recipe of any input that is neither this one nor a tool, and the block of any other target. A build made from the same description need
-# not be made again.
+# script. What is left out is the recipe of any input that is neither this one nor a tool, and the block of any other target. A patch is in there by its checksum, which
+# is one of those lines. A build made from the same description need not be made again.
 #
 # We tell those functions apart by name. The name of a recipe opens with recipe_ and that of a target's block with target_, and no other function may be named that way.
 # An edit to any other function rebuilds every input, even when it changes nothing that a build produces. A list of the functions that matter would spare us that, and
@@ -1100,7 +1183,7 @@ describe_build() {
 
 # Builds an input, unless its last successful build had the same description. That build left the description in the input's folder, as its mark. We remove the mark
 # ahead of everything else, because a run that stops halfway leaves files behind that no description fits. We then empty the folder, because a file that an earlier
-# build left there could be taken for one from this build.
+# build left there could be taken for one from this build. The source is unpacked anew for every build, and the input's patch is applied to it ahead of the recipe.
 #
 # $1 - The input's name.
 # $2 - The input that this one ends up in, when there is one. It loses its mark as well...what it holds of this one is out of date from here on, even if this run stops
@@ -1130,6 +1213,7 @@ build_input() {
   fetch
   unpack
   cd "${SOURCE}"
+  apply_patch
   "recipe_${INPUT}"
 
   echo "${description}" > "${PREFIX}/${MARK}"
@@ -1325,7 +1409,8 @@ main() {
 
   VERSIONS="$(< "${BUILDER}/versions")"
 
-  # A mistake in the versions file stops us here, rather than when we reach the input it is in.
+  # A mistake in the versions file, or a patch that does not match its line there, stops us here, rather than when we reach the input it is in. When the target has an
+  # image, it is the run in the container that compares the patch's checksum.
   if [[ -n "${TARGET_IMAGE}" ]]; then
 
     read_input "${TARGET_IMAGE}"

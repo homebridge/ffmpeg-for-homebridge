@@ -1,15 +1,21 @@
 # Copyright(C) 2026, The Homebridge Team. All rights reserved.
 #
-# versions: Every input the build downloads, and nothing else.
+# versions: Every input the build downloads, and the patch of each one whose source we change.
 #
 # Each input has a version, a SHA-256 and an address. The SHA-256 is that of its archive, and the address is where the archive is fetched from...an image has no archive,
-# and what its lines mean is said above them. build-ffmpeg refuses an archive whose checksum differs, and an address that does not carry its version. It rebuilds an
-# input when one of its lines here changes, and everything built with a tool or in an image when one of theirs does. Moving to a new release is an edit to this file.
+# and what its lines mean is said above them. An input whose source we change has a patch line too, with the SHA-256 of a file beside this one that is named for the
+# input, such as ffmpeg.patch. build-ffmpeg applies that file to the source it unpacked.
+#
+# build-ffmpeg refuses an archive or a patch whose checksum differs, and an address that does not carry its version. It rebuilds an input when one of its lines here
+# changes, and everything built with a tool or in an image when one of theirs does. Moving to a new release is an edit to this file, and an input with a patch also needs
+# one that the new release takes.
 
-# FFmpeg itself.
+# FFmpeg itself. What our patch changes in it, and why, is said at the top of ffmpeg.patch. A new release of FFmpeg needs a patch that it takes, and the checksum of that
+# patch here.
 ffmpeg.version 9.1
 ffmpeg.sha256 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
 ffmpeg.address https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+ffmpeg.patch 76ba898af712ac71f60ff74f159068bb6072e3ff0ef206752bfb3f02a3773930
 
 # The libraries linked into every binary, and OpenSSL, which is in the Mac's and the Linux binaries alone...Windows brings its own TLS. x264 has no releases...we follow
 # its stable branch, and name the commit in full because the archive's folder carries it. Its server makes the archive on request, and keeps its contents fixed but not
