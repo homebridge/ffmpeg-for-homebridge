@@ -1,0 +1,167 @@
+# Copyright(C) 2026, The Homebridge Team. All rights reserved.
+#
+# capabilities: What every FFmpeg binary we build must be able to do.
+#
+# Each line names one capability: its kind, its name as FFmpeg lists it, and, where only some targets have it, the targets that must. A line that names no target
+# applies to every target. verify-ffmpeg.mjs fails a binary that lacks any line that applies to it. Everything here is something a HomeKit camera plugin asks FFmpeg
+# for by name...removing a line is a decision to stop supporting whoever depends on it.
+
+# What the libraries we build in provide: H.264 and HEVC encoding, AAC-ELD encoding and decoding, Opus, Speex for cameras that take it as talk-back audio, and AV1
+# decoding without hardware.
+encoder libx264
+encoder libx265
+encoder libfdk_aac
+encoder libopus
+encoder libspeex
+decoder libfdk_aac
+decoder libopus
+decoder libdav1d
+
+# FFmpeg's own codecs that plugins name or rely on by default.
+encoder aac
+encoder mjpeg
+encoder mpeg1video
+encoder pcm_alaw
+encoder pcm_mulaw
+encoder pcm_s16le
+encoder rawvideo
+encoder wrapped_avframe
+decoder aac
+decoder av1
+decoder h264
+decoder hevc
+decoder mjpeg
+decoder opus
+decoder pcm_alaw
+decoder pcm_f32le
+decoder pcm_mulaw
+decoder pcm_s16le
+decoder wrapped_avframe
+
+# Filters. The color source is what a plugin's startup hardware check draws its test frames from.
+filter afftdn
+filter anullsrc
+filter aresample
+filter asendcmd
+filter color
+filter crop
+filter format
+filter fps
+filter hflip
+filter highpass
+filter hwdownload
+filter hwupload
+filter lowpass
+filter metadata
+filter pad
+filter scale
+filter select
+filter sine
+filter split
+filter testsrc
+filter testsrc2
+filter transpose
+filter vflip
+filter volume
+
+# Muxers. Nothing writes segments, but the segment muxers are the only components that declare -reset_timestamps, which every recording command passes...FFmpeg
+# refuses an option that no compiled-in component declares.
+muxer adts
+muxer alaw
+muxer flv
+muxer h264
+muxer hevc
+muxer image2
+muxer image2pipe
+muxer matroska
+muxer mjpeg
+muxer mp4
+muxer mpegts
+muxer mpjpeg
+muxer mulaw
+muxer null
+muxer nut
+muxer rawvideo
+muxer rtp
+muxer s16le
+muxer segment
+muxer stream_segment
+muxer tee
+
+# Demuxers and input devices.
+demuxer aac
+demuxer alaw
+demuxer f32le
+demuxer flv
+demuxer h264
+demuxer hevc
+demuxer hls
+demuxer image2
+demuxer jpeg_pipe
+demuxer lavfi
+demuxer mjpeg
+demuxer mov
+demuxer mp4
+demuxer mpegts
+demuxer mpjpeg
+demuxer mulaw
+demuxer nut
+demuxer rtp
+demuxer rtsp
+demuxer s16le
+demuxer sdp
+demuxer wav
+
+# Protocols. The tls and https lines are what make rtsps:// and https:// sources work.
+input-protocol crypto
+input-protocol file
+input-protocol http
+input-protocol https
+input-protocol pipe
+input-protocol rtmp
+input-protocol rtp
+input-protocol tcp
+input-protocol tls
+input-protocol udp
+output-protocol file
+output-protocol pipe
+output-protocol rtp
+output-protocol srtp
+output-protocol udp
+
+# Bitstream filters.
+bsf aac_adtstoasc
+bsf dump_extra
+bsf h264_metadata
+bsf h264_mp4toannexb
+bsf hevc_metadata
+bsf hevc_mp4toannexb
+bsf trace_headers
+
+# macOS: VideoToolbox and AudioToolbox.
+encoder aac_at darwin-arm64 darwin-x86_64
+encoder h264_videotoolbox darwin-arm64 darwin-x86_64
+encoder hevc_videotoolbox darwin-arm64 darwin-x86_64
+filter scale_vt darwin-arm64 darwin-x86_64
+hwaccel videotoolbox darwin-arm64 darwin-x86_64
+demuxer avfoundation darwin-arm64 darwin-x86_64
+
+# Linux: the V4L2 encoder for the Raspberry Pi 4, and V4L2 capture.
+encoder h264_v4l2m2m linux-aarch64 linux-x86_64
+demuxer v4l2 linux-aarch64 linux-x86_64
+
+# Windows: Intel Quick Sync, the AMD and NVIDIA encoders, and the CUDA device and upload filter that plugins hand frames to the NVIDIA encoders through.
+encoder h264_amf windows-x86_64
+encoder h264_nvenc windows-x86_64
+encoder h264_qsv windows-x86_64
+encoder hevc_amf windows-x86_64
+encoder hevc_nvenc windows-x86_64
+encoder hevc_qsv windows-x86_64
+decoder av1_qsv windows-x86_64
+decoder h264_qsv windows-x86_64
+decoder hevc_qsv windows-x86_64
+filter hwupload_cuda windows-x86_64
+filter scale_qsv windows-x86_64
+filter vpp_qsv windows-x86_64
+hwaccel cuda windows-x86_64
+hwaccel qsv windows-x86_64
