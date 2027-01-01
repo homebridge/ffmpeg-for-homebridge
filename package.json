@@ -1,7 +1,7 @@
 {
   "name": "ffmpeg-for-homebridge",
   "version": "2.2.3",
-  "description": "Static FFmpeg binaries for Homebridge camera plugins to support HomeKit video streaming (AAC-ELD and H.264) and hardware-accelerated transcoding (QSV, V4L2M2M, VideoToolbox).",
+  "description": "Static FFmpeg binaries for Homebridge camera plugins to support HomeKit video streaming (AAC-ELD, Opus, H.264, and HEVC) and hardware-accelerated transcoding (QSV, V4L2M2M, VideoToolbox).",
   "author": {
     "name": "The Homebridge Team",
     "url": "https://github.com/homebridge"
@@ -36,6 +36,8 @@
     "libfdk-aac",
     "h264_qsv",
     "h264_v4l2m2m",
-    "videotoolbox"
+    "videotoolbox",
+    "hevc",
+    "opus"
   ]
 }
