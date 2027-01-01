@@ -1,4 +1,4 @@
-/* Copyright(C) 2019-2026, The Homebridge Team. All rights reserved.
+/* Copyright(C) 2019-2027, The Homebridge Team. All rights reserved.
  *
  * index.d.ts: TypeScript type definitions for the FFmpeg binary path export.
  */

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Copyright(C) 2026, The Homebridge Team. All rights reserved.
+# Copyright(C) 2026-2027, The Homebridge Team. All rights reserved.
 #
 # build-ffmpeg: Build FFmpeg for one target, from inputs that are all locked and verified.
 #

@@ -1,4 +1,4 @@
-/* Copyright(C) 2026, The Homebridge Team. All rights reserved.
+/* Copyright(C) 2026-2027, The Homebridge Team. All rights reserved.
  *
  * verify-ffmpeg.test.mjs: Tests for the check every FFmpeg binary must pass.
  *
