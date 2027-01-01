@@ -1,7 +1,10 @@
 # build.yml: Build FFmpeg, and keep only the binaries that a machine of their own platform has checked.
 #
 # Each target is built on one machine and checked on another. The first uploads its package as an unchecked one. The second installs that package the way a user's machine
-# does and checks the FFmpeg that came out, and only then uploads the package under its own name. Nothing here publishes anything...the packages are kept with the run.
+# does and checks the FFmpeg that came out, and only then uploads the package under its own name. The packages are kept with the run.
+#
+# A run that is started with a version goes on to prepare that version's release. Once every target has passed its check, it creates a draft release and attaches the
+# checked files. The draft is all that this workflow writes to the repository, and it publishes nothing...publishing the release is the maintainer's to do.
 #
 # How FFmpeg is built is up to builder/build-ffmpeg alone, and every input it takes is in builder/versions.
 #
@@ -9,6 +12,11 @@ name: "Build FFmpeg binaries"
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "The version to prepare a draft release for, written as package.json writes it. Leave it empty to build and check alone."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -79,7 +87,7 @@ jobs:
           cp "build/$TARGET/output/record-$TARGET.txt" package/
 
       # An upload fails when it finds no file at all, and says nothing when one of several is missing. We look for each of them ourselves, ahead of every upload. Each job
-      # says which files it expects.
+      # that uploads a package says which files it expects.
       - name: "Make sure that the package is complete."
         env:
           EXPECTED: ${{ matrix.asset }} record-${{ matrix.target }}.txt
@@ -172,3 +180,121 @@ jobs:
           name: ${{ matrix.asset }}
           path: package
           if-no-files-found: error
+
+  release:
+    name: "Prepare the release"
+
+    # A target that wasn't built, or didn't pass its check, leaves the release unprepared. This is the one job that may write to the repository, and all it uses that for
+    # is to create the draft. Publishing the draft is what has ci.yml send the package to npm.
+    needs: check
+    if: inputs.version
+    runs-on: ubuntu-24.04
+
+    permissions:
+      contents: write
+
+    env:
+      TAG: v${{ inputs.version }}
+
+    steps:
+      - *checkout
+      - *node
+
+      # We prepare a release only for the version that package.json has, only on the default branch, and only once. We look for an earlier one ourselves, because gh
+      # creates a second draft for the same tag without a word, and a release for a tag that exists would be at that tag's commit and not at ours. The releases that gh
+      # lists include the drafts. We ask the remote for the tag, because the checkout doesn't bring any.
+      #
+      # Each lookup succeeds and prints nothing when nothing is there. A lookup that fails can't tell us that, and it stops the job too.
+      - name: "Make sure that the version can be released."
+        env:
+          DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          packaged="$(node -p 'require("./package.json").version')"
+
+          if [ "$VERSION" != "$packaged" ]; then
+
+            echo "This run was asked to release version $VERSION, and package.json has version $packaged." >&2
+            exit 1
+          fi
+
+          if [ "$REF" != "$DEFAULT_REF" ]; then
+
+            echo "This run is on $REF, and a release is prepared on $DEFAULT_REF alone." >&2
+            exit 1
+          fi
+
+          if ! release="$(gh release list --limit 1000 --json tagName --jq '.[] | select(.tagName == env.TAG) | .tagName')"; then
+
+            echo "The lookup of a release named $TAG failed." >&2
+            exit 1
+          fi
+
+          if [ -n "$release" ]; then
+
+            echo "There is a release named $TAG already, published or a draft." >&2
+            exit 1
+          fi
+
+          if ! tag="$(git ls-remote origin "refs/tags/$TAG")"; then
+
+            echo "The lookup of a tag named $TAG failed." >&2
+            exit 1
+          fi
+
+          if [ -n "$tag" ]; then
+
+            echo "There is a tag named $TAG already." >&2
+            exit 1
+          fi
+
+      # We name no package here, which downloads every one that this run has, each into a folder of its own name.
+      - name: "Download the packages."
+        uses: actions/download-artifact@v8
+        with:
+          path: packages
+
+      # What a release holds is up to the targets above. We take every package that the check kept, pass over the unchecked ones, and attach the one file of each package
+      # that bears the package's name, which is the name that install.js downloads it by.
+      #
+      # gh creates the draft first and uploads the files to it afterwards, and it prints the draft's address at the end. When an upload fails, the draft stays behind
+      # without all of its files, and the lookup above refuses another try for as long as it does.
+      - name: "Create the draft release."
+        env:
+          COMMIT: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          files=()
+
+          for package in packages/*; do
+
+            asset="${package##*/}"
+
+            case "$asset" in
+
+              unchecked-*) continue ;;
+            esac
+
+            if [ ! -s "$package/$asset" ]; then
+
+              echo "The package $asset does not have the file $asset." >&2
+              exit 1
+            fi
+
+            files+=("$package/$asset")
+          done
+
+          if [ "${#files[@]}" -eq 0 ]; then
+
+            echo "The check kept no package, and there is nothing to release." >&2
+            exit 1
+          fi
+
+          if ! gh release create "$TAG" --draft --target "$COMMIT" --title "$TAG" --notes "" "${files[@]}"; then
+
+            echo "The draft release could not be completed. A draft for $TAG may stand without every file, and it is to be deleted before another try." >&2
+            exit 1
+          fi
