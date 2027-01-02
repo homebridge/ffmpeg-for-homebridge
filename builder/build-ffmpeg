@@ -1,0 +1,1451 @@
+#!/bin/bash
+# Copyright(C) 2026-2027, The Homebridge Team. All rights reserved.
+#
+# build-ffmpeg: Build FFmpeg for one target, from inputs that are all locked and verified.
+#
+# The inputs are FFmpeg itself, the libraries linked into it, and the tools that build them. The versions file beside this script gives each one a version, a checksum
+# and an address. An input whose source we change has a patch beside this script as well, which is named for it, and the versions file gives the checksum of that too.
+# This script gives each input a recipe, and each target a block of settings. A recipe reads those settings and never asks which platform it is on, and it never spells
+# out a version...moving to a new release is an edit to the versions file, along with a patch that fits the release when the input has one, and a new target is a new
+# block.
+#
+# A macOS target builds on the Mac itself. What we use of the machine's own is its compiler, its basic commands, the libraries that are part of its operating system, its
+# Python to run Meson, its Perl to configure OpenSSL, its git to name the commit in the record, and the Node.js that runs the check of the finished binary.
+#
+# A Linux target builds inside a container, whose image takes the machine's place: the compiler, the basic commands, the C library, Python and Perl are the image's. We
+# start that container ourselves, and run this same script in it. All this takes of the machine is its basic commands, its git, a processor of the target's own kind, and
+# a tool that runs containers...Docker, or Apple's container tool where there is no Docker.
+#
+# A Windows target builds inside a container as well, in an image whose compiler makes Windows programs. It takes the same of the machine, apart from its processor and
+# its Node.js. An ARM processor will do as well as an Intel one, because the image has a form for each. The check is run by the machine's own Node.js, because the image
+# has none.
+#
+# Everything we write goes into one workspace folder, and we install nothing on the machine. A build in a container keeps its source trees, its home folder and its
+# temporary files there instead, and they are gone when it ends. The container tool also keeps the image on the machine, where a later build finds it.
+#
+# A run needs the network, for the image and the archives it downloads, and for an address that the check of the finished binary reads over https. The check reads it
+# every time, even when nothing is rebuilt. The check of a Windows binary reads nothing over https.
+#
+# Usage: builder/build-ffmpeg --target <target> [--workspace <dir>] [--jobs <n>]
+#
+# The workspace is build/<target> at the root of the repository unless --workspace names another, and a later run in the same workspace rebuilds only what changed. It has
+# to be an empty folder or one that this script made, because we empty folders inside it. We run as many jobs at once as the machine has processors, unless --jobs gives
+# another number.
+#
+# The finished binary is in the workspace's output folder, with a record of what it was built from and a list of everything it can do. The exit code is 0 when the binary
+# was built and passed every check, 1 when anything failed, and 2 when the command line makes no sense.
+#
+# A binary made for another system than the one that builds it, as the Windows one is, cannot run here. There is no list of what it can do in the output folder, and exit
+# code 0 means that its file passed the checks that a file can take. The whole check of such a binary runs on a machine of its own system.
+
+# Bash refuses a function name that holds a hyphen when it runs in POSIX mode, and the names of our recipes and targets hold them. A caller's POSIXLY_CORRECT turns that
+# mode on, and we turn it off ahead of the first such name.
+set +o posix
+
+# We stop at the first command that fails, inside a function as much as outside one. Bash makes an exception for whatever it calls from an "if" or beside a "||", where
+# it carries on past a failure...no recipe is ever called that way.
+set -eEu -o pipefail
+trap 'stop_at_failure "${BASH_COMMAND}"' ERR
+
+# Exit codes. A usage error has its own, because it says nothing about the build.
+EXIT_FAILED=1
+EXIT_USAGE=2
+
+# Where this script and the files it reads are, and the repository they are part of.
+BUILDER="$(cd "$(dirname "${BASH_SOURCE[0]}")" > /dev/null && pwd)"
+REPOSITORY="$(dirname "${BUILDER}")"
+
+# How many processors this machine has.
+PROCESSORS="$(getconf _NPROCESSORS_ONLN)"
+
+# What the script passes itself first when it starts over in an empty environment. What it found out beforehand comes next, and STARTED_OVER_END closes that part...the
+# caller's own arguments follow.
+STARTED_OVER="--started-over"
+STARTED_OVER_END="--"
+
+# The file that marks an input as built. It is in the folder the input was installed into, and holds the description of what the build was made from.
+MARK="built-from.txt"
+
+# The file that marks a folder as one of our workspaces.
+WORKSPACE_MARK="build-ffmpeg-workspace.txt"
+
+# The file that is in the workspace while a container starts. The run on the host puts it there, and the run in the container takes it away before it builds anything.
+STARTING_MARK="container-starting.txt"
+
+# What we are doing, worded to follow "failed in" in a sentence.
+ACTIVITY="its own setup"
+
+# Targets.
+#
+# Each block sets everything its target decides: the compiler, the program that FFmpeg's build makes, the command that prints a SHA-256, the PATH behind the tools we
+# build, those tools, the headers and the libraries in the order we build them, what it adds to the environment, and what it adds to the arguments of a recipe. Headers
+# are a kind of input of their own, because nothing of them is linked. A function named target_<target> is all it takes for --target to accept a name.
+#
+# A target can also name an image to build in, a Node.js of our own to run the check with, and a folder outside the workspace to work in. An empty one means that the
+# target builds on the machine itself, uses the caller's Node.js, and works in the workspace. A target with an image lists the processors that the image has a form for,
+# by the names Linux gives them. We start that image on no other machine. Without an image the list is empty, and nothing reads it.
+#
+# A target whose binary is for another system than the one that builds it names that system, in CMake's spelling, and the triplet that opens the name of each of its
+# compiler's tools. It also names the C++ compiler, which a build for its own system finds by itself. All of them are empty for a target that builds for its own system.
+# set_cross_arguments makes what the recipes read of these settings, and that is empty then as well.
+#
+# Every list may be empty, apart from the command that prints a SHA-256. The Bash that comes with macOS takes an empty list for a variable nobody set, and we stop at one
+# of those. That is why we read a list as ${LIST[@]+"${LIST[@]}"}, which gives its items when it has any and nothing at all when it has none.
+
+# Sets the libraries of a target: the ones that are in every binary, which are named here and nowhere else, and after them the target's own. We keep the list in a
+# function because describe_build compares the text of functions. A build would not see a change to a list that stood outside one.
+#
+# $@ - The libraries that the target adds.
+set_libraries() {
+
+  TARGET_LIBRARIES=(zlib x264 x265 fdk-aac opus speex dav1d "$@")
+}
+
+# Apple Silicon, on the oldest macOS we serve and later. That version is also stated in verify-ffmpeg.mjs, in install.js as a Darwin kernel version, and in the build
+# workflow as the machine that checks the finished binary...they all describe the same release and change together.
+#
+# We name the SDK ourselves because Apple's compiler searches /usr/local for headers and libraries when nobody does, and that is where Homebrew lives on an Intel Mac.
+# CMake searches Homebrew's folders on every Mac, and we tell it to pass over them. Everything FFmpeg takes from macOS is named, because we switch off its own search for
+# what the machine has. With that off, FFmpeg looks for iconv in the C library alone, and macOS keeps iconv in a library of its own...that is why we name the library too.
+target_darwin-arm64() {
+
+  local sdk
+
+  sdk="$(xcrun --show-sdk-path)"
+
+  TARGET_COMPILER="clang"
+  TARGET_CXX_COMPILER=""
+  TARGET_IMAGE=""
+  TARGET_NODE=""
+  TARGET_PATH="${PATH}"
+  TARGET_PROGRAM="ffmpeg"
+  TARGET_SCRATCH=""
+  TARGET_SYSTEM=""
+  TARGET_TRIPLET=""
+  TARGET_CHECKSUM=(shasum -a 256)
+  TARGET_PROCESSORS=()
+  TARGET_TOOLS=(cmake-macos ninja-macos meson pkgconf)
+  TARGET_HEADERS=()
+  TARGET_ENVIRONMENT=("MACOSX_DEPLOYMENT_TARGET=15.0" "SDKROOT=${sdk}")
+
+  set_libraries openssl
+
+  TARGET_OPENSSL_ARGS=(darwin64-arm64)
+  TARGET_X265_ARGS=("-DCMAKE_IGNORE_PREFIX_PATH=/opt/homebrew;/usr/local")
+
+  TARGET_FFMPEG_ARGS=(
+    --cc="${TARGET_COMPILER}" --extra-version=homebridge-darwin-arm64 --enable-pthreads --enable-openssl --enable-videotoolbox --enable-audiotoolbox
+    --enable-avfoundation --enable-coreimage --enable-appkit --enable-bzlib --enable-iconv --extra-libs=-liconv
+  )
+}
+
+# What the Linux targets share, which is everything but the processor and the assembler that Intel code needs. The image has each tool that we do not build, its
+# pkg-config among them.
+#
+# The image keeps its CMake in /usr/local/bin. The Mac's PATH leaves that folder out, because Homebrew has it there. We work under /var/tmp, on the container's own disk,
+# because a source tree that Apple's tool mounts from the machine does not build reliably, and because a user the image has no account for can write there.
+#
+# OpenSSL takes no option here to go without its asynchronous jobs. The C library of the image has no support for them, and OpenSSL's own source leaves them out for it.
+#
+# x265 writes the libraries that its compiler links by default into its .pc file, and one of those, gcc_s, has no static form. -static-libgcc has the compiler leave it
+# out. libnuma is a library we do not build.
+#
+# FFmpeg is linked with nothing left to load, for whatever Linux it meets. The C library here, musl, gives a thread 128 KB of stack unless the program's header asks for
+# more. x264 and x265 start threads without asking, and x265's slower presets need more than that and crash. The linker writes 2 MB into the header for all of them. iconv
+# is part of this C library, and FFmpeg leaves it out unless we name it...none of the lists FFmpeg prints would show that it was gone.
+#
+# $1 - The processor, as the names of our inputs spell it.
+set_linux_target() {
+
+  TARGET_COMPILER="gcc"
+  TARGET_CXX_COMPILER=""
+  TARGET_IMAGE="image-linux-$1"
+  TARGET_NODE="node-linux-$1"
+  TARGET_PATH="/usr/local/bin:${PATH}"
+  TARGET_PROGRAM="ffmpeg"
+  TARGET_SCRATCH="/var/tmp/build-ffmpeg"
+  TARGET_SYSTEM=""
+  TARGET_TRIPLET=""
+  TARGET_CHECKSUM=(sha256sum)
+  TARGET_PROCESSORS=("$1")
+  TARGET_TOOLS=(ninja meson "${TARGET_NODE}")
+  TARGET_HEADERS=()
+  TARGET_ENVIRONMENT=()
+
+  set_libraries openssl
+
+  TARGET_OPENSSL_ARGS=("linux-$1")
+  TARGET_X265_ARGS=(-DENABLE_LIBNUMA=OFF -DCMAKE_CXX_FLAGS=-static-libgcc)
+
+  TARGET_FFMPEG_ARGS=(
+    --cc="${TARGET_COMPILER}" --extra-version="homebridge-linux-$1" --extra-ldexeflags="-static -Wl,-z,stack-size=2097152" --enable-pthreads --enable-openssl
+    --enable-v4l2-m2m --enable-iconv
+  )
+}
+
+target_linux-aarch64() {
+
+  set_linux_target aarch64
+}
+
+target_linux-x86_64() {
+
+  set_linux_target x86_64
+
+  TARGET_TOOLS+=(nasm)
+}
+
+# Windows 10 and later, on an Intel or AMD processor. It is built on Linux by the image's Clang, which makes Windows programs on any processor that the image has a form
+# for. The image has every tool but Meson. It gives that Clang a name that ends in -gcc as well, which is the one zlib's configure script picks...a log can read as if GCC
+# were at work.
+#
+# The image keeps its compiler in a folder of its own. FFmpeg compiles the filters for NVIDIA's cards with a program named clang, and that is where it finds one. We work
+# under /var/tmp for the reasons the Linux targets do. No Node.js is named, because the finished binary does not run in the image, and the caller's can check its file.
+#
+# FFmpeg puts the cross prefix in front of the name of pkg-config too, and the image has no program of that name. That is why we name pkg-config itself.
+#
+# FFmpeg is linked with nothing left to load but what Windows brings. Without -static it would ask for the C++ library and the unwinder of this compiler, which are not
+# part of Windows. A thread gets the stack that the program's header asks for, and this linker asks for 1 MB unless it is told otherwise. We ask for 2 MB, as on Linux,
+# for x265's slower presets.
+#
+# FFmpeg would take Windows' own threads here without being told, and we name them all the same. Each of the other options below is off unless we name it. Quick Sync
+# finds its card through Direct3D. FFmpeg's inputs that read a screen or a camera, dshow, gdigrab and vfwcap, come on by themselves. So does gfxcapture, its filter that
+# records the screen, once Direct3D 11 is on. We leave those to FFmpeg.
+target_windows-x86_64() {
+
+  TARGET_COMPILER="x86_64-w64-mingw32-clang"
+  TARGET_CXX_COMPILER="x86_64-w64-mingw32-clang++"
+  TARGET_IMAGE="image-windows-x86_64"
+  TARGET_NODE=""
+  TARGET_PATH="/opt/llvm-mingw/bin:${PATH}"
+  TARGET_PROGRAM="ffmpeg.exe"
+  TARGET_SCRATCH="/var/tmp/build-ffmpeg"
+  TARGET_SYSTEM="Windows"
+  TARGET_TRIPLET="x86_64-w64-mingw32"
+  TARGET_CHECKSUM=(sha256sum)
+  TARGET_PROCESSORS=(aarch64 x86_64)
+  TARGET_TOOLS=(meson)
+  TARGET_HEADERS=(amf-headers nv-codec-headers)
+  TARGET_ENVIRONMENT=()
+
+  set_libraries libvpl
+
+  TARGET_X265_ARGS=()
+
+  TARGET_FFMPEG_ARGS=(
+    --cc="${TARGET_COMPILER}" --arch=x86_64 --target-os=mingw32 --cross-prefix="${TARGET_TRIPLET}-" --pkg-config=pkg-config
+    --extra-version=homebridge-windows-x86_64 --extra-ldexeflags="-static -Wl,--stack,2097152" --enable-w32threads --enable-schannel --enable-mediafoundation
+    --enable-dxva2 --enable-d3d11va --enable-libvpl --enable-ffnvcodec --enable-nvenc --enable-nvdec --enable-cuvid --enable-cuda-llvm --enable-amf
+  )
+}
+
+# Recipes. Each one runs in its input's source folder and installs into the folder PREFIX names, and nowhere else. That folder belongs to the input alone and is empty
+# when the recipe starts...a recipe makes whatever folders it needs in there, and has nothing to remove.
+
+# Recipes for the tools. Each one puts its programs in a bin folder, and that folder goes on the PATH.
+
+# CMake finds its modules beside its program, which is why the two are installed together.
+recipe_cmake-macos() {
+
+  step install
+  cp -R CMake.app/Contents/bin CMake.app/Contents/share "${PREFIX}"
+}
+
+recipe_ninja-macos() {
+
+  step install
+  mkdir "${PREFIX}/bin"
+  install -m 755 ninja "${PREFIX}/bin/ninja"
+}
+
+# Ninja builds itself. Its script compiles a first Ninja with nothing but the compiler, and that one builds the program we install.
+recipe_ninja() {
+
+  step build
+  /usr/bin/python3 configure.py --bootstrap
+
+  step install
+  mkdir "${PREFIX}/bin"
+  install -m 755 ninja "${PREFIX}/bin/ninja"
+}
+
+recipe_nasm() {
+
+  step configure
+  ./configure --prefix="${PREFIX}"
+
+  step build
+  make -j "${JOBS}"
+
+  step install
+  make install
+}
+
+# Each Linux target has a Node.js of its own, and all of them are installed the same way. We take the program alone, because the check uses none of what comes with it.
+install_node() {
+
+  step install
+  mkdir "${PREFIX}/bin"
+  install -m 755 bin/node "${PREFIX}/bin/node"
+}
+
+recipe_node-linux-aarch64() {
+
+  install_node
+}
+
+recipe_node-linux-x86_64() {
+
+  install_node
+}
+
+# Meson is a Python program that runs from its own source...installing it takes a copy, and a script that starts it. The Python we name is that of the machine, or of the
+# image when we build in one. A Mac's is the oldest of them, and the version of Meson is chosen for that one.
+recipe_meson() {
+
+  step install
+  mkdir "${PREFIX}/bin"
+  cp -R "${SOURCE}" "${PREFIX}/meson"
+  printf '#!/bin/sh\nexec /usr/bin/python3 "%s" "$@"\n' "${PREFIX}/meson/meson.py" > "${PREFIX}/bin/meson"
+  chmod 755 "${PREFIX}/bin/meson"
+}
+
+# FFmpeg looks for a program named pkg-config, which is what the link is for. We tell pkgconf which folders are the system's, because it takes its own to be, and it
+# leaves the system's folders out of its answers.
+recipe_pkgconf() {
+
+  step configure
+  meson setup build --prefix="${PREFIX}" --buildtype=release --default-library=static -Dwith-system-libdir=/usr/lib -Dwith-system-includedir=/usr/include
+
+  step build
+  ninja -C build -j "${JOBS}"
+
+  step install
+  ninja -C build install
+  ln -sf pkgconf "${PREFIX}/bin/pkg-config"
+}
+
+# Recipes for the headers. Each one puts them in an include folder, along with a .pc file when they come with one.
+
+recipe_amf-headers() {
+
+  step install
+  mkdir "${PREFIX}/include"
+  cp -R AMF "${PREFIX}/include"
+}
+
+recipe_nv-codec-headers() {
+
+  step install
+  make PREFIX="${PREFIX}" install
+}
+
+# Recipes for the libraries. Each one installs a static library alone, along with the .pc file through which pkg-config tells FFmpeg where that library is. What a recipe
+# has to say about another system, for a target that builds for one, is in the arguments that set_cross_arguments makes.
+
+# zlib's configure script takes the target's triplet from the environment, and an empty one for none.
+recipe_zlib() {
+
+  step configure
+  CHOST="${TARGET_TRIPLET}" ./configure --prefix="${PREFIX}" --static
+
+  step build
+  make -j "${JOBS}"
+
+  step install
+  make install
+}
+
+# OpenSSL compiles in the folders where it looks for certificates, engines and modules. Certificates have to come from where the user's machine keeps them. The other two
+# would be folders in our workspace, and we build neither engines nor modules...we give the build names that say nothing about this machine. We install the development
+# files alone, because a full install writes to /etc/ssl.
+#
+# Looking in /etc/ssl would also have OpenSSL read the settings that the user's machine keeps there, in openssl.cnf. They are written for that machine's own OpenSSL, and
+# one that ours does not know can make every secure connection fail. With no-autoload-config it reads none of them, and it finds certificates all the same.
+recipe_openssl() {
+
+  step configure
+  ./Configure ${TARGET_OPENSSL_ARGS[@]+"${TARGET_OPENSSL_ARGS[@]}"} --prefix="${PREFIX}" --libdir=lib --openssldir=/etc/ssl no-shared no-tests no-apps no-docs \
+    no-module no-autoload-config
+
+  step build
+  make -j "${JOBS}" ENGINESDIR=/etc/ssl/engines MODULESDIR=/etc/ssl/modules
+
+  step install
+  make install_dev
+}
+
+recipe_x264() {
+
+  step configure
+  ./configure --prefix="${PREFIX}" --enable-static --enable-pic --disable-cli ${CROSS_X264_ARGS[@]+"${CROSS_X264_ARGS[@]}"}
+
+  step build
+  make -j "${JOBS}"
+
+  step install
+  make install
+}
+
+# One compile of x265 encodes at one bit depth. The multilib option compiles it for every depth it supports, and joins them in one library.
+recipe_x265() {
+
+  step configure
+  cmake -S source -B build/ninja -G Ninja -DCMAKE_INSTALL_PREFIX="${PREFIX}" -DCMAKE_BUILD_TYPE=Release -DENABLE_SHARED=OFF -DENABLE_CLI=OFF \
+    -DENABLE_MULTILIB=ON -DENABLE_HDR10_PLUS=ON ${CROSS_CMAKE_ARGS[@]+"${CROSS_CMAKE_ARGS[@]}"} ${TARGET_X265_ARGS[@]+"${TARGET_X265_ARGS[@]}"}
+
+  step build
+  cmake --build build/ninja
+
+  step install
+  cmake --install build/ninja
+}
+
+recipe_fdk-aac() {
+
+  step configure
+  ./configure --prefix="${PREFIX}" --disable-shared --enable-static --with-pic ${CROSS_AUTOCONF_ARGS[@]+"${CROSS_AUTOCONF_ARGS[@]}"}
+
+  step build
+  make -j "${JOBS}"
+
+  step install
+  make install
+}
+
+recipe_opus() {
+
+  step configure
+  ./configure --prefix="${PREFIX}" --disable-shared --enable-static --disable-extra-programs --disable-doc \
+    ${CROSS_AUTOCONF_ARGS[@]+"${CROSS_AUTOCONF_ARGS[@]}"}
+
+  step build
+  make -j "${JOBS}"
+
+  step install
+  make install
+}
+
+recipe_speex() {
+
+  step configure
+  ./configure --prefix="${PREFIX}" --disable-shared --enable-static --disable-binaries ${CROSS_AUTOCONF_ARGS[@]+"${CROSS_AUTOCONF_ARGS[@]}"}
+
+  step build
+  make -j "${JOBS}"
+
+  step install
+  make install
+}
+
+recipe_dav1d() {
+
+  step configure
+  meson setup build --prefix="${PREFIX}" --libdir=lib --buildtype=release --default-library=static -Denable_tools=false -Denable_tests=false \
+    ${CROSS_MESON_ARGS[@]+"${CROSS_MESON_ARGS[@]}"}
+
+  step build
+  ninja -C build -j "${JOBS}"
+
+  step install
+  ninja -C build install
+}
+
+# libvpl is written in C++, and its .pc file leaves a place for the name of the C++ library, which nothing in its own build fills in. We fill it in, because FFmpeg's
+# configure script tests libvpl with the C compiler, which adds no C++ library by itself. Clang takes this name for that of its own.
+recipe_libvpl() {
+
+  step configure
+  cmake -S . -B build/ninja -G Ninja -DCMAKE_INSTALL_PREFIX="${PREFIX}" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DINSTALL_EXAMPLES=OFF \
+    -DCXX_LIB=-lstdc++ ${CROSS_CMAKE_ARGS[@]+"${CROSS_CMAKE_ARGS[@]}"}
+
+  step build
+  cmake --build build/ninja
+
+  step install
+  cmake --install build/ninja
+}
+
+# The recipe for FFmpeg. Its configure line is compiled into the binary, which is why it names no folder of this machine: the prefix is where the package's archives put
+# the binary, and every library is found through pkg-config. FFmpeg would otherwise use whatever it found on the machine it was built on. We switch that off and ask for
+# each thing by name...what is asked for and not found stops the build. We never install FFmpeg, because the one program is all we ship.
+recipe_ffmpeg() {
+
+  step configure
+  ./configure --prefix=/usr/local --disable-autodetect --enable-gpl --enable-nonfree --enable-static --disable-shared --disable-debug --disable-doc --disable-ffplay \
+    --disable-ffprobe --enable-hardcoded-tables --pkg-config-flags=--static --enable-zlib --enable-libx264 --enable-libx265 --enable-libfdk-aac --enable-libopus \
+    --enable-libspeex --enable-libdav1d ${TARGET_FFMPEG_ARGS[@]+"${TARGET_FFMPEG_ARGS[@]}"}
+
+  step build
+  make -j "${JOBS}"
+
+  step copy
+  install -m 755 "${TARGET_PROGRAM}" "${PREFIX}/${TARGET_PROGRAM}"
+}
+
+# Stopping.
+
+# Stops the build with an explanation.
+#
+# $1 - What went wrong, as a complete sentence.
+stop() {
+
+  echo "build-ffmpeg: $1" >&2
+  exit "${EXIT_FAILED}"
+}
+
+# Stops the build because a command failed. Bash calls this for us, and calls it in a subshell first when the command ran in one...we say nothing there, because the
+# failure ends the subshell and we are called again outside it.
+#
+# $1 - The command that failed, as it is written in this script.
+stop_at_failure() {
+
+  if (( BASH_SUBSHELL == 0 )); then
+
+    stop "The build failed in ${ACTIVITY}, at this command: $1"
+  fi
+
+  exit "${EXIT_FAILED}"
+}
+
+# Stops because of the command line.
+#
+# $1 - What is wrong with it, as a complete sentence.
+stop_at_usage() {
+
+  local targets
+
+  targets="$(compgen -A function target_)"
+  targets="${targets//target_/}"
+
+  echo "build-ffmpeg: $1" >&2
+  echo "Usage: builder/build-ffmpeg --target <target> [--workspace <dir>] [--jobs <n>]" >&2
+  echo "Targets: ${targets//$'\n'/, }." >&2
+  exit "${EXIT_USAGE}"
+}
+
+# Starting.
+
+# Starts the script over in an empty environment, which leaves nothing the caller exported to reach a build. Bash can take back an exported variable or function, but
+# doing that by hand needs a list of every one, and starting over leaves nothing behind in one step.
+#
+# We first find the programs that a caller's PATH leads to, because an empty environment has none, and we hand their paths on. Not every target needs each of them. One
+# that is missing is handed on as an empty path, and the target that needs it says so. We ask Node.js for its own path rather than searching for it, because what a PATH
+# offers can be a wrapper that needs the environment we are about to leave. The container tool finds its own service and settings through a few of the caller's variables,
+# and we hand those on as well, for that tool alone.
+#
+# $@ - The script's arguments.
+start_over() {
+
+  local name node setting=() tool
+
+  node="$(node --print process.execPath 2> /dev/null)" || node=""
+  tool="$(type -P docker || type -P container)" || tool=""
+
+  for name in DOCKER_CONFIG DOCKER_CONTEXT DOCKER_HOST HOME; do
+
+    if [[ -n "${!name:-}" ]]; then
+
+      setting+=("${name}=${!name}")
+    fi
+  done
+
+  exec /usr/bin/env -i /bin/bash "${BASH_SOURCE[0]}" "${STARTED_OVER}" "${node}" "" "" "${tool}" ${setting[@]+"${setting[@]}"} "${STARTED_OVER_END}" "$@"
+}
+
+# Reads the command line into TARGET, WORKSPACE and JOBS.
+#
+# $@ - The script's arguments.
+read_arguments() {
+
+  JOBS=""
+  TARGET=""
+  WORKSPACE=""
+
+  while (( $# > 0 )); do
+
+    case "$1" in
+
+      --jobs) JOBS="${2:-}" ;;
+      --target) TARGET="${2:-}" ;;
+      --workspace) WORKSPACE="${2:-}" ;;
+      *) stop_at_usage "There is no option named $1." ;;
+    esac
+
+    # An empty value is a missing one. A shell passes it when the variable behind it was never set.
+    if [[ -z "${2:-}" ]]; then
+
+      stop_at_usage "The option $1 needs a value."
+    fi
+
+    shift 2
+  done
+
+  if [[ -z "${TARGET}" ]]; then
+
+    stop_at_usage "The option --target is required."
+  fi
+
+  if ! declare -F "target_${TARGET}" > /dev/null; then
+
+    stop_at_usage "There is no target named ${TARGET}."
+  fi
+
+  JOBS="${JOBS:-${PROCESSORS}}"
+
+  if [[ ! "${JOBS}" =~ ^[1-9][0-9]*$ ]]; then
+
+    stop_at_usage "The option --jobs needs a whole number above zero."
+  fi
+
+  WORKSPACE="${WORKSPACE:-${REPOSITORY}/build/${TARGET}}"
+
+  if [[ "${WORKSPACE}" != /* ]]; then
+
+    WORKSPACE="${PWD}/${WORKSPACE}"
+  fi
+
+  # FFmpeg's configure script splits what pkg-config tells it at every space, and a path with one in it would fall apart there.
+  if [[ "${WORKSPACE}" == *[[:space:]]* ]]; then
+
+    stop_at_usage "The workspace's path must not hold a space, and this one does: ${WORKSPACE}"
+  fi
+}
+
+# Reads the target's settings, and stops when the target cannot be built with what we were given. The target's block reads the machine with programs on the system's PATH,
+# and builds its own PATH from that one.
+#
+# CHECK_SIDE says which run has the finished binary checked, the one in the container or the one on the host. It is the side that has the Node.js. A Node.js of the
+# target's own is one of its tools, and a target with an image has its tools in the container. The caller's is on the host.
+read_target() {
+
+  local path
+
+  export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+
+  "target_${TARGET}"
+
+  # A target's container mounts these folders. Docker and Apple's tool take the description of a mount apart at every comma, and Apple's does so at every equals sign as
+  # well.
+  for path in "${WORKSPACE}" "${REPOSITORY}"; do
+
+    if [[ -n "${TARGET_IMAGE}" && "${path}" == *[,=]* ]]; then
+
+      stop_at_usage "To build ${TARGET}, the paths of the workspace and the repository must not hold a comma or an equals sign, and this one does: ${path}"
+    fi
+  done
+
+  CHECK_SIDE="host"
+
+  if [[ -n "${TARGET_IMAGE}" && -n "${TARGET_NODE}" ]]; then
+
+    CHECK_SIDE="container"
+  fi
+
+  if [[ "${SIDE}" == "${CHECK_SIDE}" && -z "${TARGET_NODE}" && -z "${NODE}" ]]; then
+
+    stop "Checking a finished binary takes Node.js, and there is no working node on the PATH."
+  fi
+}
+
+# Creates the workspace and the folders that every run needs in it, and sets the variables that name what is in there. The folder a build works in is the workspace too,
+# unless the target names another.
+#
+# We empty folders inside a workspace without asking, which must never happen to files of someone's own. We refuse a folder that holds anything, unless it also holds the
+# file that marks it as ours. That file is written ahead of the folders, because a run that ended between the two would otherwise leave a workspace no later run accepts.
+prepare_workspace() {
+
+  local contents
+
+  mkdir -p "${WORKSPACE}"
+  WORKSPACE="$(cd "${WORKSPACE}" && pwd)"
+  contents="$(ls -A "${WORKSPACE}")"
+
+  if [[ -n "${contents}" && ! -f "${WORKSPACE}/${WORKSPACE_MARK}" ]]; then
+
+    stop_at_usage "The workspace is neither empty nor one that this script made. Remove the folder or name another: ${WORKSPACE}"
+  fi
+
+  echo "This folder is a workspace of builder/build-ffmpeg, which overwrites and removes what is in it." > "${WORKSPACE}/${WORKSPACE_MARK}"
+
+  DOWNLOADS="${WORKSPACE}/downloads"
+  INSTALLED="${WORKSPACE}/installed"
+  OUTPUT="${WORKSPACE}/output"
+  BINARY="${OUTPUT}/${TARGET_PROGRAM}"
+  LIST="${OUTPUT}/capabilities-${TARGET}.txt"
+  RECORD="${OUTPUT}/record-${TARGET}.txt"
+  SCRATCH="${TARGET_SCRATCH:-${WORKSPACE}}"
+  SOURCES="${SCRATCH}/sources"
+
+  mkdir -p "${DOWNLOADS}" "${INSTALLED}"
+}
+
+# Sets the environment every build runs in, all of it, and makes the folders it names. What a build can see follows from the target's settings: the bin folder of each
+# tool, ahead of the target's own PATH and in the order the target lists them, the folder where each library keeps its .pc files, and the folders of the headers.
+#
+# PKG_CONFIG_LIBDIR is the whole of where pkg-config looks. PKG_CONFIG_PATH would add to that, and stays unset. CMAKE_BUILD_PARALLEL_LEVEL reaches the builds that x265
+# starts for itself, which take no option of ours.
+#
+# CPATH is where the compiler looks for the target's headers, because not all of them have a .pc file to say where they are. We name them in the environment because
+# FFmpeg writes the arguments of its configure script into the binary, and a folder named there would be one of this machine's. CPATH stays unset when a target has no
+# headers, because an empty part of it means the folder that the compiler runs in.
+set_environment() {
+
+  local folders="" input setting
+
+  export CMAKE_BUILD_PARALLEL_LEVEL="${JOBS}"
+  export HOME="${SCRATCH}/home"
+  export LC_ALL="C"
+  export TMPDIR="${SCRATCH}/tmp"
+
+  mkdir -p "${HOME}" "${SOURCES}" "${TMPDIR}"
+
+  # We export one setting at a time, because an export that is given none prints every variable there is.
+  for setting in ${TARGET_ENVIRONMENT[@]+"${TARGET_ENVIRONMENT[@]}"}; do
+
+    export "${setting}"
+  done
+
+  for input in ${TARGET_TOOLS[@]+"${TARGET_TOOLS[@]}"}; do
+
+    folders+="${INSTALLED}/${input}/bin:"
+  done
+
+  export PATH="${folders}${TARGET_PATH}"
+  folders=""
+
+  for input in ${TARGET_HEADERS[@]+"${TARGET_HEADERS[@]}"} ${TARGET_LIBRARIES[@]+"${TARGET_LIBRARIES[@]}"}; do
+
+    folders+="${INSTALLED}/${input}/lib/pkgconfig:"
+  done
+
+  export PKG_CONFIG_LIBDIR="${folders%:}"
+  folders=""
+
+  for input in ${TARGET_HEADERS[@]+"${TARGET_HEADERS[@]}"}; do
+
+    folders+="${INSTALLED}/${input}/include:"
+  done
+
+  if [[ -n "${folders}" ]]; then
+
+    export CPATH="${folders%:}"
+  fi
+}
+
+# Makes what the recipes read from the settings that name another system. Each kind of build takes that system in words of its own, and a recipe adds the words of its
+# kind to its arguments. There are none to add when the target builds for the system it is built on.
+#
+# CMake and Meson read it from a file, which we write into the workspace. CMake would take the same settings on its command line, and x265 is why we give them in a file.
+# It starts a build of its own for each further bit depth, and hands on the file, but not a processor that the command line named...without one, x265 cannot tell which
+# assembly code to compile. The triplet opens with the processor's name, which CMake and Meson spell the same way.
+set_cross_arguments() {
+
+  local processor
+
+  CROSS_AUTOCONF_ARGS=()
+  CROSS_CMAKE_ARGS=()
+  CROSS_MESON_ARGS=()
+  CROSS_X264_ARGS=()
+
+  if [[ -z "${TARGET_TRIPLET}" ]]; then
+
+    return
+  fi
+
+  processor="${TARGET_TRIPLET%%-*}"
+
+  CROSS_AUTOCONF_ARGS=("--host=${TARGET_TRIPLET}")
+  CROSS_CMAKE_ARGS=(--toolchain "${WORKSPACE}/cross.cmake")
+  CROSS_MESON_ARGS=(--cross-file "${WORKSPACE}/cross.meson")
+  CROSS_X264_ARGS=("--host=${TARGET_TRIPLET}" "--cross-prefix=${TARGET_TRIPLET}-")
+
+  {
+    echo "set(CMAKE_SYSTEM_NAME ${TARGET_SYSTEM})"
+    echo "set(CMAKE_SYSTEM_PROCESSOR ${processor})"
+    echo "set(CMAKE_C_COMPILER ${TARGET_COMPILER})"
+    echo "set(CMAKE_CXX_COMPILER ${TARGET_CXX_COMPILER})"
+  } > "${WORKSPACE}/cross.cmake"
+
+  # Meson spells the system as CMake does, in lowercase.
+  {
+    echo "[binaries]"
+    echo "c = '${TARGET_COMPILER}'"
+    echo "ar = '${TARGET_TRIPLET}-ar'"
+    echo
+    echo "[host_machine]"
+    echo "system = '$(tr "[:upper:]" "[:lower:]" <<< "${TARGET_SYSTEM}")'"
+    echo "cpu_family = '${processor}'"
+    echo "cpu = '${processor}'"
+    echo "endian = 'little'"
+  } > "${WORKSPACE}/cross.meson"
+}
+
+# Asks git a question about the repository of this script, and prints the answer. When git refuses, we print the first line of what it said about that instead. What git
+# says beside an answer it does give is a warning, and we leave it out.
+#
+# The environment we started over in hides which files the caller has git ignore, and nothing the caller exported can point git at another repository. Git may refresh its
+# index when it is asked for a status, and --no-optional-locks keeps it from writing to the repository.
+#
+# $@ - The question, as git's own arguments.
+ask_git() {
+
+  local words
+
+  # The answer leaves through a channel of its own, which keeps it apart from what git says beside it.
+  if ! { words="$(git --no-optional-locks -C "${BUILDER}" "$@" 2>&1 >&3)"; } 3>&1; then
+
+    echo "${words%%$'\n'*}"
+
+    return 1
+  fi
+}
+
+# Reads which commit this script is from, and whether any file git tracks differs from that commit.
+#
+# We do this right before the build, because someone may edit a file or commit while a build runs, and the record would then name what we did not build from. We leave out
+# every file that git does not track.
+#
+# A copy of this script can sit in a repository that knows nothing of it, whose commit says nothing about the copy. That is why we first ask whether git tracks the
+# script. Git also refuses a repository that belongs to someone else, which is what a caller who uses sudo meets. We say why there is no commit, in git's own words, and
+# build all the same.
+#
+# We ask for the commit with rev-list, because it prints nothing when there is none. rev-parse would print the name we asked about.
+read_commit() {
+
+  local answer
+
+  if answer="$(ask_git ls-files --error-unmatch "${BASH_SOURCE[0]##*/}")" && answer="$(ask_git rev-list --max-count=1 HEAD)" && COMMIT="${answer}" &&
+    answer="$(ask_git status --porcelain --untracked-files=no)"; then
+
+    TREE="${answer:+changed}"
+    TREE="${TREE:-clean}"
+  else
+
+    COMMIT="unknown"
+    TREE="unknown"
+    echo "build-ffmpeg: The record will not name the commit that this build is from, because git answered: ${answer}" >&2
+  fi
+}
+
+# Building in a container.
+
+# Runs the container tool and waits for it. All it gets of the caller's is the settings that start_over found for it, along with a PATH that opens with the tool's own
+# folder...Docker looks there for the programs that hold a registry's passwords.
+#
+# We run it in the background and wait, because Bash acts on a signal at once only while it waits. Turning job control on for the start gives the tool a process group of
+# its own, and a terminal then sends its Ctrl-C and its hangup to us and not to the tool. A tool that ends ahead of its container leaves the container behind, and
+# stop_container is what ends them in the right order.
+#
+# $@ - The tool's arguments.
+run_container_tool() {
+
+  set -m
+  /usr/bin/env -i ${CONTAINER_SETTINGS[@]+"${CONTAINER_SETTINGS[@]}"} PATH="${CONTAINER_TOOL%/*}:${PATH}" "${CONTAINER_TOOL}" "$@" < /dev/null &
+  set +m
+
+  wait "$!"
+}
+
+# Ends the container because a signal told us to stop. Whatever that signal was, we send the tool a TERM, which every tool passes on to its container, and wait until the
+# tool has ended. We ignore any further signal, because one would cut that wait short and leave the container behind.
+#
+# While a container is still starting, nothing in it can hear the TERM, and the tool would end without it. We first wait for the script inside to show that it is there.
+# We give that a minute, because a start that hangs must not keep us from stopping.
+stop_container() {
+
+  local limit=$(( SECONDS + 60 ))
+
+  trap "" HUP INT TERM
+
+  # A terminal that has closed takes this line with it. The echo fails then, and that must not end us ahead of the TERM below.
+  echo "build-ffmpeg: Stopping the build of ${TARGET}. This can take up to a minute." >&2 || true
+
+  while [[ -f "${WORKSPACE}/${STARTING_MARK}" && -n "$(jobs -pr)" ]] && (( SECONDS < limit )); do
+
+    sleep 0.2
+  done
+
+  kill -TERM $(jobs -pr) 2> /dev/null || true
+  wait
+
+  stop "The build was interrupted."
+}
+
+# Builds the target in its container, by running this script again inside it.
+#
+# We name the image by its digest and leave its tag out, because the digest alone decides which image that is. The container can read the repository and not write to it.
+# It runs as the caller, who then owns every file it leaves in the workspace, and --init puts a program in it that passes signals on to the script. env empties the
+# environment that the image sets. We hand in the commit, because a container can see the files of a repository and still not its commits...a worktree keeps those in a
+# folder outside itself.
+run_in_container() {
+
+  local file machine options platform processors="${TARGET_PROCESSORS[*]}" proof
+
+  ACTIVITY="the container of ${TARGET}"
+
+  # A Mac calls the processor arm64 that Linux calls aarch64.
+  machine="$(uname -m)"
+  machine="${machine/#arm64/aarch64}"
+
+  # A container for another processor would run under translation, and Apple's tool installs Rosetta for that without asking.
+  if [[ " ${processors} " != *" ${machine} "* ]]; then
+
+    stop "The target ${TARGET} is built only on a machine whose processor is ${processors// / or }, and the processor of this one is ${machine}."
+  fi
+
+  # We name this machine's platform wherever we name an image, by the names that Docker and Apple's tool share. An image can have a form for more than one processor, and
+  # a tool that was left to choose could take the form of another.
+  case "${machine}" in
+
+    aarch64) platform="linux/arm64" ;;
+    x86_64) platform="linux/amd64" ;;
+  esac
+
+  if [[ -z "${CONTAINER_TOOL}" ]]; then
+
+    stop "Building ${TARGET} takes a tool that runs containers, and neither docker nor container is on the PATH."
+  fi
+
+  options=(
+    --rm --init --platform "${platform}" --user "$(id -u):$(id -g)" --entrypoint /usr/bin/env
+    --mount "type=bind,source=${REPOSITORY},target=/repository,readonly" --mount "type=bind,source=${WORKSPACE},target=/workspace"
+  )
+
+  # Apple's tool gives a container 1 GB of memory unless it is told otherwise, which is too little to build in, and it refuses to give one more processors than the
+  # machine has. Docker sets no such limits.
+  if [[ "${CONTAINER_TOOL##*/}" == "container" ]]; then
+
+    options+=(--cpus "$(( JOBS < PROCESSORS ? JOBS : PROCESSORS ))" --memory 8g)
+  fi
+
+  # A container that never got to start leaves its mark behind, and nothing is starting yet.
+  rm -f "${WORKSPACE}/${STARTING_MARK}"
+  trap stop_container HUP INT TERM
+
+  # We fetch the image ahead of reading the commit. Starting the container would fetch it too, and the minutes that can take would lie between the commit we name and the
+  # script the container reads. A fetch that fails does not stop us, because the image may be here already...when it is not, starting the container says what is wrong.
+  run_container_tool image pull --platform "${platform}" "${IMAGE}" ||
+    echo "build-ffmpeg: The image of ${TARGET} could not be fetched. The build goes on with the copy on this machine, if there is one." >&2
+
+  read_commit
+
+  # A tool that does nothing can end without an error too. Our proof that the build ran is what it leaves last: the list of what the binary can do when the container has
+  # the binary checked, and the record and the binary when it does not. We remove those ahead of the build, and nothing else...a build that fails leaves the rest.
+  if [[ "${CHECK_SIDE}" == "container" ]]; then
+
+    proof=("${LIST}")
+  else
+
+    proof=("${RECORD}" "${BINARY}")
+  fi
+
+  rm -f "${proof[@]}"
+  echo "A container that uses this workspace is starting." > "${WORKSPACE}/${STARTING_MARK}"
+
+  run_container_tool run "${options[@]}" "${IMAGE}" -i /bin/bash /repository/builder/build-ffmpeg "${STARTED_OVER}" "" "${COMMIT}" "${TREE}" "" "${STARTED_OVER_END}" \
+    --target "${TARGET}" --workspace /workspace --jobs "${JOBS}" || stop "The build of ${TARGET} failed in its container, for the reason given above."
+
+  trap - HUP INT TERM
+
+  for file in "${proof[@]}"; do
+
+    if [[ ! -f "${file}" ]]; then
+
+      stop "The build of ${TARGET} did not run. Its container reported no failure, and it left no ${file##*/}."
+    fi
+  done
+}
+
+# Building.
+
+# Names the step of a recipe that comes next, for whoever reads the log and for the message that says where a build stopped.
+#
+# $1 - The step's name.
+step() {
+
+  ACTIVITY="the $1 step of ${INPUT}"
+  echo "build-ffmpeg: Starting ${ACTIVITY}."
+}
+
+# Finds one fact about the current input in the versions file. A fact the file gives more than once reads the same as one it does not give, because nothing says which
+# of the lines is meant.
+#
+# $1 - The fact's name: version, sha256, address or patch.
+look_up() {
+
+  awk -v name="${INPUT}.$1" '$1 == name { count++; value = $2 } END { if(count == 1) print value }' <<< "${VERSIONS}"
+}
+
+# Prints the SHA-256 of a file.
+#
+# $1 - The file's path.
+print_checksum() {
+
+  local line
+
+  line="$("${TARGET_CHECKSUM[@]}" "$1")"
+  echo "${line%% *}"
+}
+
+# Finds the current input's patch, and sets PATCH to its path, or to nothing for an input that has none. A patch is a file beside this script and a line in the versions
+# file, and we stop when one is there without the other. Somebody meant the input to be changed, and we would build it as it comes without a word about that.
+#
+# We also stop at a patch whose checksum is not the one in its line. That line is what has an input built again and what the record names, and it speaks for the file only
+# while the two agree. The checksum is compared on the side that builds, because the target names the command that prints it for the system it builds on.
+read_patch() {
+
+  local actual expected lines
+
+  PATCH="${BUILDER}/${INPUT}.patch"
+  lines="$(awk -v name="${INPUT}.patch" '$1 == name' <<< "${VERSIONS}")"
+
+  if [[ -z "${lines}" && ! -f "${PATCH}" ]]; then
+
+    PATCH=""
+
+    return
+  fi
+
+  if [[ -z "${lines}" ]]; then
+
+    stop "There is a patch for ${INPUT}, and the versions file has no line for it: ${PATCH}"
+  fi
+
+  expected="$(look_up patch)"
+
+  if [[ -z "${expected}" ]]; then
+
+    stop "The versions file must give ${INPUT} exactly one patch."
+  fi
+
+  if [[ ! -f "${PATCH}" ]]; then
+
+    stop "The versions file gives ${INPUT} a patch, and there is no such file: ${PATCH}"
+  fi
+
+  if [[ "${SIDE}" == "host" && -n "${TARGET_IMAGE}" ]]; then
+
+    return
+  fi
+
+  actual="$(print_checksum "${PATCH}")"
+
+  if [[ "${actual}" != "${expected}" ]]; then
+
+    stop "The patch of ${INPUT} is not the one we expect. Its checksum is ${actual}, and the versions file says ${expected}."
+  fi
+}
+
+# Reads everything the versions file says about an input, finds its patch when it has one, and makes it the current one.
+#
+# $1 - The input's name.
+read_input() {
+
+  local fact
+
+  INPUT="$1"
+  ACTIVITY="the setup of ${INPUT}"
+  PREFIX="${INSTALLED}/${INPUT}"
+  SOURCE="${SOURCES}/${INPUT}"
+
+  for fact in version sha256 address; do
+
+    if [[ -z "$(look_up "${fact}")" ]]; then
+
+      stop "The versions file must give ${INPUT} exactly one ${fact}."
+    fi
+  done
+
+  ADDRESS="$(look_up address)"
+  SHA256="$(look_up sha256)"
+  VERSION="$(look_up version)"
+
+  # An address spells out the version it is for. If only one of the two were changed, we would build one release and call it by the other's name. The version must stand
+  # whole in the address, because part of a longer one, such as 1.2 in 1.2.1, is another release. We refuse a digit or a dot right before it, and right after it a
+  # digit, a letter, or a dot that a digit follows.
+  if [[ ! "${ADDRESS}" =~ (^|[^0-9.])"${VERSION}"([^0-9A-Za-z.]|\.[^0-9]|\.?$) ]]; then
+
+    stop "The address of ${INPUT} does not carry its version, ${VERSION}: ${ADDRESS}"
+  fi
+
+  read_patch
+}
+
+# Downloads the current input's archive, unless an earlier run did, and checks it every time. An archive takes its name only once all of it is here, which keeps a
+# download that was cut short from passing for one. That name carries the version, because not every address ends in a file name that does.
+#
+# A server can stop answering and leave the connection open, and curl would wait for it without end. We give it limits on how long a connection may take to open and how
+# long a transfer may crawl, which turns a stall into a failure, and curl tries again after a failure.
+fetch() {
+
+  local actual suffix
+
+  step download
+  suffix="${ADDRESS##*.}"
+
+  if [[ "${ADDRESS}" == *.tar.* ]]; then
+
+    suffix="tar.${suffix}"
+  fi
+
+  ARCHIVE="${DOWNLOADS}/${INPUT}-${VERSION}.${suffix}"
+
+  if [[ ! -f "${ARCHIVE}" ]]; then
+
+    curl --fail --location --proto "=https" --connect-timeout 30 --speed-limit 1024 --speed-time 60 --retry 3 --retry-all-errors --silent --show-error \
+      --output "${ARCHIVE}.partial" "${ADDRESS}"
+    mv "${ARCHIVE}.partial" "${ARCHIVE}"
+  fi
+
+  step checksum
+  actual="$(print_checksum "${ARCHIVE}")"
+
+  if [[ "${actual}" != "${SHA256}" ]]; then
+
+    rm -f "${ARCHIVE}"
+    stop "The archive of ${INPUT} ${VERSION} is not the one we expect, and has been removed. Its checksum is ${actual}, and the versions file says ${SHA256}."
+  fi
+
+  echo "build-ffmpeg: The checksum of ${INPUT} ${VERSION} matches."
+}
+
+# Unpacks the current input's archive into an empty folder, without the folder that a source archive wraps its files in. A zip archive is unpacked as it is, because
+# Ninja's wraps its file in no folder...one that does wrap its files would need that folder left out as well.
+unpack() {
+
+  step unpack
+  rm -rf "${SOURCE}"
+  mkdir "${SOURCE}"
+
+  case "${ARCHIVE}" in
+
+    *.zip) unzip -q "${ARCHIVE}" -d "${SOURCE}" ;;
+    *) tar -xf "${ARCHIVE}" -C "${SOURCE}" --strip-components 1 ;;
+  esac
+}
+
+# Applies the current input's patch, when it has one, to the source we are in. A patch that names a line or a file that the source does not have stops the build, and -N,
+# -F0 and -f keep the patch program from doing something else instead. Without -F0, it can make a change where the lines around it are not the ones the patch names.
+# Without -f, it asks the terminal where a missing file is, and waits for an answer. With neither -N nor -f, the Mac's own takes a change back out of a source that
+# already holds it.
+#
+# We read the patch once more right before we apply it. The download and the unpacking take a while, and a patch that someone changed meanwhile is not the one whose
+# checksum decided this build...a binary made from it would not be the one its record describes.
+apply_patch() {
+
+  read_patch
+
+  if [[ -z "${PATCH}" ]]; then
+
+    return
+  fi
+
+  step patch
+  patch -p1 -N -F0 -f < "${PATCH}"
+}
+
+# Prints everything that decides what a build of the current input produces: the lines the versions file holds for it, for every tool of the target and for the target's
+# image, the recipes of the input and the tools, the compiler, the workspace, what the target adds to the environment, and the text of every other function in this
+# script. What is left out is the recipe of any input that is neither this one nor a tool, and the block of any other target. A patch is in there by its checksum, which
+# is one of those lines. A build made from the same description need not be made again.
+#
+# We tell those functions apart by name. The name of a recipe opens with recipe_ and that of a target's block with target_, and no other function may be named that way.
+# An edit to any other function rebuilds every input, even when it changes nothing that a build produces. A list of the functions that matter would spare us that, and
+# nobody would notice the day it was missing one.
+describe_build() {
+
+  local input name
+
+  for input in ${TARGET_IMAGE} ${TARGET_TOOLS[@]+"${TARGET_TOOLS[@]}"} "${INPUT}"; do
+
+    awk -v name="${input}." 'index($1, name) == 1' <<< "${VERSIONS}"
+
+    # An image is an input that nobody builds, and has no recipe.
+    if [[ "${input}" != "${TARGET_IMAGE}" ]]; then
+
+      declare -f "recipe_${input}"
+    fi
+  done
+
+  printf "%s\n" "${COMPILER_VERSION}" "${WORKSPACE}" ${TARGET_ENVIRONMENT[@]+"${TARGET_ENVIRONMENT[@]}"}
+
+  for name in $(compgen -A function); do
+
+    case "${name}" in
+
+      "target_${TARGET}") declare -f "${name}" ;;
+      recipe_* | target_*) ;;
+      *) declare -f "${name}" ;;
+    esac
+  done
+}
+
+# Builds an input, unless its last successful build had the same description. That build left the description in the input's folder, as its mark. We remove the mark
+# ahead of everything else, because a run that stops halfway leaves files behind that no description fits. We then empty the folder, because a file that an earlier
+# build left there could be taken for one from this build. The source is unpacked anew for every build, and the input's patch is applied to it ahead of the recipe.
+#
+# $1 - The input's name.
+# $2 - The input that this one ends up in, when there is one. It loses its mark as well...what it holds of this one is out of date from here on, even if this run stops
+#      before it gets there.
+build_input() {
+
+  local description input
+
+  read_input "$1"
+  description="$(describe_build)"
+
+  if [[ -f "${PREFIX}/${MARK}" && "$(< "${PREFIX}/${MARK}")" == "${description}" ]]; then
+
+    echo "build-ffmpeg: Skipping ${INPUT} ${VERSION}, which has not changed since it was built."
+
+    return
+  fi
+
+  for input in "$@"; do
+
+    rm -f "${INSTALLED}/${input}/${MARK}"
+  done
+
+  rm -rf "${PREFIX}"
+  mkdir "${PREFIX}"
+
+  fetch
+  unpack
+  cd "${SOURCE}"
+  apply_patch
+  "recipe_${INPUT}"
+
+  echo "${description}" > "${PREFIX}/${MARK}"
+}
+
+# Stops unless a folder of the input we have just built or skipped holds a file that FFmpeg will need from there. Somebody may have removed it since an earlier run built
+# the input, and the input's mark would have every later run skip the input and stop right here. We remove the mark first, which has the next run build the input again.
+#
+# $1 - The folder, as a path inside the input's own.
+# $2 - The ending of the file's name.
+# $3 - What the file is, worded to follow "There is no" in a sentence.
+confirm_file() {
+
+  if [[ -z "$(find "${PREFIX}/$1" -name "*$2" -print -quit 2> /dev/null)" ]]; then
+
+    rm -f "${PREFIX}/${MARK}"
+    stop "There is no $3 of ${INPUT} in ${PREFIX}/$1. The next run builds ${INPUT} again."
+  fi
+}
+
+# Stops unless the library we have just built or skipped is where FFmpeg will look for it: a .pc file that tells pkg-config about it, and a static library. We cannot
+# leave this to FFmpeg, because it takes the system's zlib without a word when ours is not there, and the record would then name a zlib that is not in the binary.
+confirm_library() {
+
+  confirm_file lib/pkgconfig .pc ".pc file"
+  confirm_file lib .a "static library"
+}
+
+# Stops unless the headers we have just installed or skipped are where FFmpeg will look for them. Some headers come with a .pc file, and it finds those through that file
+# alone. Whether there is one to look for shows in the folder that the recipe left for it.
+confirm_headers() {
+
+  confirm_file include .h "header"
+
+  if [[ -d "${PREFIX}/lib/pkgconfig" ]]; then
+
+    confirm_file lib/pkgconfig .pc ".pc file"
+  fi
+}
+
+# Finishing.
+#
+# The output folder is written at the end of every run, whether or not anything was rebuilt. FFmpeg is the last input we read and the last we build, which leaves PREFIX
+# at the folder its binary is in and VERSION at the one the binary must report.
+
+# Copies the finished binary from FFmpeg's own folder. The one that stays behind there is what lets a later run bring back a copy that someone moved away. We empty the
+# output folder first, because the record and the list of another target would otherwise stay beside a binary they do not describe.
+copy_binary() {
+
+  ACTIVITY="the copy of the finished binary"
+
+  rm -rf "${OUTPUT}"
+  mkdir "${OUTPUT}"
+  install -m 755 "${PREFIX}/${TARGET_PROGRAM}" "${BINARY}"
+}
+
+# Writes down what the binary was built from, in the grammar of the versions file.
+write_record() {
+
+  ACTIVITY="the record of what was built"
+
+  {
+    echo "target ${TARGET}"
+    echo "commit ${COMMIT}"
+    echo "tree ${TREE}"
+    echo "compiler ${COMPILER_VERSION}"
+    echo
+    echo "${VERSIONS}"
+  } > "${RECORD}"
+}
+
+# Checks the finished binary with the target's own Node.js, or with the caller's when it has none. A script that does nothing exits 0 too, and we stop when the check
+# leaves no proof that it ran.
+#
+# The whole check lists everything the binary can do, and the list is the proof. There is no list of an earlier run in the output folder, which was emptied for this
+# binary. A binary for another system cannot run here. We have its file checked, and the proof is what the check prints.
+check_binary() {
+
+  local check report
+
+  ACTIVITY="the check of the finished binary"
+
+  if [[ -n "${TARGET_NODE}" ]]; then
+
+    NODE="${INSTALLED}/${TARGET_NODE}/bin/node"
+  fi
+
+  check=("${NODE}" "${BUILDER}/verify-ffmpeg.mjs" --binary "${BINARY}" --target "${TARGET}")
+
+  if [[ -z "${TARGET_TRIPLET}" ]]; then
+
+    if ! "${check[@]}" --ffmpeg-version "${VERSION}" --dump "${LIST}"; then
+
+      stop "The finished binary failed its check, for the reason given above."
+    fi
+
+    if [[ ! -f "${LIST}" ]]; then
+
+      stop "The check of the finished binary did not run. It reported no failure, and it left no list of what the binary can do."
+    fi
+
+    return
+  fi
+
+  if ! report="$("${check[@]}" --file-only)"; then
+
+    echo "${report}"
+    stop "The finished binary failed the check of its file, for the reason given above."
+  fi
+
+  if [[ -z "${report}" ]]; then
+
+    stop "The check of the finished binary did not run. It reported no failure, and it printed nothing."
+  fi
+
+  echo "${report}"
+}
+
+# Builds everything the target asks for on the machine we are on, which is the container when we run inside one.
+build_target() {
+
+  local compiler input
+
+  set_environment
+  set_cross_arguments
+
+  compiler="$("${TARGET_COMPILER}" --version)"
+  COMPILER_VERSION="${compiler%%$'\n'*}"
+
+  for input in ${TARGET_TOOLS[@]+"${TARGET_TOOLS[@]}"}; do
+
+    build_input "${input}"
+  done
+
+  for input in ${TARGET_HEADERS[@]+"${TARGET_HEADERS[@]}"}; do
+
+    build_input "${input}" ffmpeg
+    confirm_headers
+  done
+
+  for input in ${TARGET_LIBRARIES[@]+"${TARGET_LIBRARIES[@]}"}; do
+
+    build_input "${input}" ffmpeg
+    confirm_library
+  done
+
+  # FFmpeg's mark says that its program is here to be copied. With the program gone the mark is wrong, and we remove it to have FFmpeg built again.
+  if [[ ! -f "${INSTALLED}/ffmpeg/${TARGET_PROGRAM}" ]]; then
+
+    rm -f "${INSTALLED}/ffmpeg/${MARK}"
+  fi
+
+  build_input ffmpeg
+  copy_binary
+  write_record
+}
+
+main() {
+
+  local input
+
+  if [[ "${1:-}" != "${STARTED_OVER}" ]]; then
+
+    start_over "$@"
+  fi
+
+  NODE="$2"
+  COMMIT="$3"
+  TREE="$4"
+  CONTAINER_TOOL="$5"
+  CONTAINER_SETTINGS=()
+  shift 5
+
+  # Which side of a container we are on. The run on the host hands a commit to the run it starts inside, and nobody else does...start_over leaves the commit empty.
+  SIDE="host"
+
+  if [[ -n "${COMMIT}" ]]; then
+
+    SIDE="container"
+  fi
+
+  while [[ "$1" != "${STARTED_OVER_END}" ]]; do
+
+    CONTAINER_SETTINGS+=("$1")
+    shift
+  done
+
+  shift
+
+  read_arguments "$@"
+  read_target
+  prepare_workspace
+
+  VERSIONS="$(< "${BUILDER}/versions")"
+
+  # A mistake in the versions file, or a patch that does not match its line there, stops us here, rather than when we reach the input it is in. When the target has an
+  # image, it is the run in the container that compares the patch's checksum.
+  if [[ -n "${TARGET_IMAGE}" ]]; then
+
+    read_input "${TARGET_IMAGE}"
+    IMAGE="${ADDRESS%:*}@sha256:${SHA256}"
+  fi
+
+  for input in ${TARGET_TOOLS[@]+"${TARGET_TOOLS[@]}"} ${TARGET_HEADERS[@]+"${TARGET_HEADERS[@]}"} ${TARGET_LIBRARIES[@]+"${TARGET_LIBRARIES[@]}"} ffmpeg; do
+
+    read_input "${input}"
+  done
+
+  if [[ "${SIDE}" == "container" ]]; then
+
+    rm -f "${WORKSPACE}/${STARTING_MARK}"
+    build_target
+  elif [[ -n "${TARGET_IMAGE}" ]]; then
+
+    run_in_container
+  else
+
+    read_commit
+    build_target
+  fi
+
+  if [[ "${SIDE}" == "${CHECK_SIDE}" ]]; then
+
+    check_binary
+  fi
+
+  # The run on the host has the last word, because it knows where on the machine the binary is.
+  if [[ "${SIDE}" == "host" ]]; then
+
+    echo "build-ffmpeg: FFmpeg ${VERSION} for ${TARGET} is ready: ${BINARY}"
+  fi
+}
+
+# Bash reads a script as it runs it, and a build takes long enough for someone to edit this file meanwhile. With the exit on the same line, Bash has read all it needs.
+main "$@"; exit

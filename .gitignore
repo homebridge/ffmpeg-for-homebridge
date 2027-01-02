@@ -1,6 +1,4 @@
-workspace
 build
-packages
 node_modules
 ffmpeg
 *.tgz

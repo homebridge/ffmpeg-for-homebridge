@@ -1,279 +1,300 @@
-# build.yml: Build FFmpeg binaries.
+# build.yml: Build FFmpeg, and keep only the binaries that a machine of their own platform has checked.
+#
+# Each target is built on one machine and checked on another. The first uploads its package as an unchecked one. The second installs that package the way a user's machine
+# does and checks the FFmpeg that came out, and only then uploads the package under its own name. The packages are kept with the run.
+#
+# A run that is started with a version goes on to prepare that version's release. Once every target has passed its check, it creates a draft release and attaches the
+# checked files. The draft is all that this workflow writes to the repository, and it publishes nothing...publishing the release is the maintainer's to do.
+#
+# How FFmpeg is built is up to builder/build-ffmpeg alone, and every input it takes is in builder/versions.
 #
 name: "Build FFmpeg binaries"
 
 on:
   workflow_dispatch:
     inputs:
+      version:
+        description: "The version to prepare a draft release for, written as package.json writes it. Leave it empty to build and check alone."
+        type: string
+        default: ""
 
-      alpine_aarch64:
-        description: "Linux (ARM64 / aarch64)"
-        type: boolean
-        default: true
+permissions:
+  contents: read
 
-      alpine_arm32v7:
-        description: "Linux (ARMv7 / arm32v7)"
-        type: boolean
-        default: true
-
-      alpine_x86_64:
-        description: "Linux (Intel / x86_64)"
-        type: boolean
-        default: true
-
-      darwin_arm64:
-        description: "macOS (Apple Silicon / arm64)"
-        type: boolean
-        default: true
-
-      darwin_x86_64:
-        description: "macOS (Intel / x86_64)"
-        type: boolean
-        default: false
-
-      windows_x86_64:
-        description: "Windows (Intel / x86_64)"
-        type: boolean
-        default: true
-
-env:
-
-  # Which version of FFmpeg we want to build. The downstream scripts all inherit from this value.
-  FFMPEG_VERSION: "8.0"
+# Every script here is written for Bash.
+defaults:
+  run:
+    shell: bash
 
 jobs:
 
-  plan:
+  build:
+    name: "Build FFmpeg"
 
-    name: "Select targets"
-    runs-on: ubuntu-latest
-    outputs:
-      matrix: ${{ steps.select.outputs.matrix }}
+    # The targets, each with the machine that builds it, the one that checks it, and the file that install.js downloads for it. A Linux target builds on a machine of its
+    # own processor, in a container that builder/build-ffmpeg starts, and it is checked outside that container. The Windows target builds in a container on Linux, where
+    # its binary cannot run. macos-15 is the oldest macOS we serve, and follows the version that builder/build-ffmpeg states...a binary built on a newer one has to prove
+    # itself there. windows-2022 is the oldest Windows that GitHub has.
+    #
+    # One failed target leaves the others running, and it still fails the run.
+    strategy: &targets
+      fail-fast: false
+      matrix:
+        include:
+          - { target: darwin-arm64, builder: macos-26, checker: macos-15, asset: ffmpeg-darwin-arm64.tar.gz }
+          - { target: linux-aarch64, builder: ubuntu-24.04-arm, checker: ubuntu-24.04-arm, asset: ffmpeg-alpine-aarch64.tar.gz }
+          - { target: linux-x86_64, builder: ubuntu-24.04, checker: ubuntu-24.04, asset: ffmpeg-alpine-x86_64.tar.gz }
+          - { target: windows-x86_64, builder: ubuntu-24.04, checker: windows-2022, asset: ffmpeg.exe }
+
+    runs-on: ${{ matrix.builder }}
+
+    env: &names
+      ASSET: ${{ matrix.asset }}
+      TARGET: ${{ matrix.target }}
 
     steps:
+      - &checkout
+        name: "Checkout the repository."
+        uses: actions/checkout@v7
 
-      - id: select
-        shell: bash
+      - &node
+        name: "Setup the node environment."
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: "Build FFmpeg."
+        run: builder/build-ffmpeg --target "$TARGET"
+
+      # An archive holds FFmpeg at the path where install.js looks for it, and someone who unpacks the archive by hand gets FFmpeg in its usual place. For Windows,
+      # install.js downloads the program itself. The record of what FFmpeg was built from goes beside it. The list of what it can do is not here yet...the machine that
+      # checks the package writes that one.
+      - name: "Package FFmpeg."
         run: |
+          mkdir package
 
-          set -euo pipefail
+          case "$ASSET" in
 
-          # Our catalog of build targets.
-          read -r -d '' CATALOG <<'JSON' || true
-          {
+            *.tar.gz)
+              mkdir -p root/usr/local/bin
+              install -m 755 "build/$TARGET/output/ffmpeg" root/usr/local/bin/ffmpeg
+              tar -C root -czf "package/$ASSET" .
+              ;;
 
-            "alpine-aarch64": {
+            *) cp "build/$TARGET/output/$ASSET" package/ ;;
+          esac
 
-              "name": "alpine-aarch64",
-              "os": "ubuntu-24.04-arm",
-              "BASE_IMAGE": "library/alpine:latest",
-              "BUILDPLATFORM": "linux/aarch64",
-              "DOCKERFILE": "linux",
-              "TARGET_ARCH": "aarch64",
-              "TARGET_OS": "alpine",
-              "TARGETPLATFORM": "linux/aarch64"
-            },
+          cp "build/$TARGET/output/record-$TARGET.txt" package/
 
-            "alpine-arm32v7": {
+      # An upload fails when it finds no file at all, and says nothing when one of several is missing. We look for each of them ourselves, ahead of every upload. Each job
+      # that uploads a package says which files it expects.
+      - name: "Make sure that the package is complete."
+        env:
+          EXPECTED: ${{ matrix.asset }} record-${{ matrix.target }}.txt
+        run: &complete |
+          ls -l package
 
-              "name": "alpine-arm32v7",
-              "os": "ubuntu-latest",
-              "BASE_IMAGE": "library/alpine:latest",
-              "BUILDPLATFORM": "linux/x86_64",
-              "DOCKERFILE": "linux",
-              "TARGET_ARCH": "armv7l",
-              "TARGET_OS": "alpine",
-              "TARGETPLATFORM": "linux/arm/v7"
-            },
+          for file in $EXPECTED; do
 
-            "alpine-x86_64": {
+            if [ ! -s "package/$file" ]; then
 
-              "name": "alpine-x86_64",
-              "os": "ubuntu-latest",
-              "BASE_IMAGE": "library/alpine:latest",
-              "BUILDPLATFORM": "linux/x86_64",
-              "DOCKERFILE": "linux",
-              "TARGET_ARCH": "x86_64",
-              "TARGET_OS": "alpine",
-              "TARGETPLATFORM": "linux/x86_64"
-            },
+              echo "The package of $TARGET has no $file." >&2
+              exit 1
+            fi
+          done
 
-            "darwin-arm64": {
+      # GitHub can run a failed target again by itself, for as long as it still has the packages that the other targets left here. That is what the days are for.
+      - name: "Upload the unchecked package."
+        uses: actions/upload-artifact@v7
+        with:
+          name: unchecked-${{ matrix.asset }}
+          path: package
+          if-no-files-found: error
+          retention-days: 7
 
-              "name": "darwin-arm64",
-              "os": "macos-15"
-            },
+  check:
+    name: "Check FFmpeg"
 
-            "darwin-x86_64": {
+    # Nothing is kept unless every target was built.
+    needs: build
 
-              "name": "darwin-x86_64",
-              "os": "macos-15-large"
-            },
+    strategy: *targets
+    runs-on: ${{ matrix.checker }}
+    env: *names
 
-            "windows-x86_64": {
+    steps:
+      - *checkout
+      - *node
 
-              "name": "windows-x86_64",
-              "os": "ubuntu-latest",
-              "BASE_IMAGE": "library/ubuntu:jammy",
-              "BUILDPLATFORM": "linux/x86_64",
-              "DOCKERFILE": "windows",
-              "TARGETPLATFORM": "linux/x86_64"
-            }
-          }
-          JSON
+      - name: "Download the unchecked package."
+        uses: actions/download-artifact@v8
+        with:
+          name: unchecked-${{ matrix.asset }}
+          path: package
 
-          # Decode which targets we've elected to build.
-          SELECTED=()
+      # We hand the asset to install.js as a download it already has, under a version that was never released...if it did not take the file, there is no release that it
+      # could fetch in its place. It exits cleanly whatever happens, and only the path that index.js gives says whether FFmpeg arrived. That is also why we first remove
+      # what an earlier install left. We copy the asset and never move it, because the package it is in is what we keep.
+      #
+      # On Windows, git ends each line of builder/versions with a carriage return, and the version we read there would end with it too. We take it off.
+      #
+      # The list of everything FFmpeg can do joins the package, which is kept only when the check passes. The list matters most when the check fails, and we print it into
+      # the log then.
+      - name: "Install the package and check what it delivers."
+        run: |
+          rm -rf .build ffmpeg ffmpeg.exe
+          mkdir .build
+          cp "package/$ASSET" ".build/v0.0.0-$ASSET"
+          npm_package_version=0.0.0 node install.js
 
-          add_unique() {
+          ffmpeg="$(node -p 'require("./index.js") ?? ""')"
 
-            local i="$1"
+          if [ -z "$ffmpeg" ]; then
 
-            for e in "${SELECTED[@]-}"; do [[ "$e" == "$i" ]] && return; done
+            echo "The installer did not deliver FFmpeg from the package of $TARGET." >&2
+            exit 1
+          fi
 
-            SELECTED+=("$i")
-          }
+          list="package/capabilities-$TARGET.txt"
+          version="$(tr -d '\r' < builder/versions | awk '$1 == "ffmpeg.version" { print $2 }')"
 
-          [[ "${{ github.event.inputs.alpine_aarch64 }}"  == 'true' ]] && add_unique alpine-aarch64
-          [[ "${{ github.event.inputs.alpine_arm32v7 }}" == 'true' ]] && add_unique alpine-arm32v7
-          [[ "${{ github.event.inputs.alpine_x86_64 }}"  == 'true' ]] && add_unique alpine-x86_64
-          [[ "${{ github.event.inputs.darwin_arm64 }}"   == 'true' ]] && add_unique darwin-arm64
-          [[ "${{ github.event.inputs.darwin_x86_64 }}"  == 'true' ]] && add_unique darwin-x86_64
-          [[ "${{ github.event.inputs.windows_x86_64 }}" == 'true' ]] && add_unique windows-x86_64
+          if ! node builder/verify-ffmpeg.mjs --binary "$ffmpeg" --target "$TARGET" --ffmpeg-version "$version" --dump "$list"; then
 
-          if [[ ${#SELECTED[@]} -eq 0 ]]; then
+            if [ -f "$list" ]; then
 
-            echo "::error::No targets selected. Please check at least one target."
+              echo "The check failed. This is everything that the FFmpeg of $TARGET can do:"
+              cat "$list"
+            fi
 
             exit 1
           fi
 
-          # Next we build a JSON array catalog of settings for all our targets.
-          sel_json="$(printf '%s\n' "${SELECTED[@]}" | jq -R . | jq -s -c .)"
+      - name: "Make sure that the package is complete."
+        env:
+          EXPECTED: ${{ matrix.asset }} record-${{ matrix.target }}.txt capabilities-${{ matrix.target }}.txt
+        run: *complete
 
-          # Now we filter the selected targets from our target catalog.
-          matrix="$(jq -c --argjson sel "${sel_json}" '[$sel[] as $k | .[$k]]' <<< "${CATALOG}")"
-
-          # Output our final matrix recipe to build.
-          echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
-
-  build:
-
-    name: "Build FFmpeg"
-    needs: plan
-    runs-on: ${{ matrix.os }}
-    continue-on-error: true
-
-    strategy:
-
-      matrix:
-        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
-
-    steps:
-
-      - uses: actions/checkout@v7
-
-      - name: "Caching workspace (Linux)."
-        if: runner.os == 'Linux' && matrix.DOCKERFILE != 'windows'
-        id: cache-linux
-        uses: actions/cache@v6
-        with:
-          path: build
-          key: ${{ matrix.name }}-${{ env.FFMPEG_VERSION }}-${{ hashFiles('build-ffmpeg', 'Dockerfile.linux') }}
-
-      - name: "Caching workspace (macOS)."
-        if: runner.os == 'macOS'
-        id: cache-macos
-        uses: actions/cache@v6
-        with:
-          path: build
-          key: ${{ matrix.name }}-${{ env.FFMPEG_VERSION }}-${{ hashFiles('build-ffmpeg', 'build-macOS.sh') }}
-
-      # Docker image creation for our non-macOS runners.
-      - name: "Docker: creating the build image."
-        if: runner.os == 'Linux'
-        run: |
-
-          set -euo pipefail
-
-          # Configure QEMU to register handlers for our target architectures.
-          docker run --privileged --rm tonistiigi/binfmt --install all
-
-          # Build the image that will become our build environment.
-          docker buildx create --name ffmpeg-builder-${{ matrix.name }} --driver docker-container --use
-          docker buildx build \
-            --builder ffmpeg-builder-${{ matrix.name }} \
-            --platform ${{ matrix.TARGETPLATFORM }} \
-            --build-arg BASE_IMAGE=${{ matrix.BASE_IMAGE }} \
-            --build-arg BUILDPLATFORM=${{ matrix.BUILDPLATFORM }} \
-            --build-arg FFMPEG_VERSION=${{ env.FFMPEG_VERSION }} \
-            --build-arg TARGETPLATFORM=${{ matrix.TARGETPLATFORM }} \
-            --load \
-            -t ffmpeg-builder-${{ matrix.name }} \
-            -f Dockerfile.${{ matrix.DOCKERFILE }} .
-
-      # Build our binaries using the Docker images we've created for non-macOS runners.
-      - name: "Docker: building FFmpeg."
-        if: runner.os == 'Linux'
-        run: |
-
-          set -euo pipefail
-          mkdir -p build
-
-          # Start the build environment for our requested target.
-          docker run --rm --platform=${{ matrix.TARGETPLATFORM }} \
-            -e EXTRA_VERSION="homebridge-${{ (matrix.TARGET_OS && matrix.TARGET_ARCH && format('{0}-{1}', matrix.TARGET_OS, matrix.TARGET_ARCH)) ||
-              matrix.name }}-static" \
-            -e FFMPEG_VERSION=${{ env.FFMPEG_VERSION }} \
-            -e TARGET_OS=${{ matrix.TARGET_OS }} \
-            -e TARGET_ARCH=${{ matrix.TARGET_ARCH }} \
-            -v "$(pwd)"/build:/build \
-            ffmpeg-builder-${{ matrix.name }}
-
-          # Fix any permissions issues that may have arisen due to containerization.
-          sudo chown -R "$USER":"$USER" build
-
-      # Build macOS binaries.
-      - name: "macOS: building FFmpeg."
-        if: runner.os == 'macOS'
-        run: |
-
-          set -euo pipefail
-          mkdir -p build
-
-          # Execute the build script.
-          cd build && EXTRA_VERSION="homebridge-${{ matrix.name }}" SKIPINSTALL=yes VERBOSE=yes ../build-ffmpeg --build --enable-gpl-and-non-free
-
-      # Package our binaries for non-Windows operating systems.
-      - name: "Linux and macOS: packaging FFmpeg."
-        if: matrix.DOCKERFILE != 'windows'
-        run: |
-
-          set -euo pipefail
-          mkdir -p package/usr/local/bin/
-
-          # Emulate the filesystem hierarchy so it's easily discoverable in a user's PATH.
-          cp build/workspace/bin/ffmpeg package/usr/local/bin/ffmpeg
-
-          # Package it up.
-          tar -C package -zcvf ffmpeg-${{ matrix.name }}.tar.gz .
-
-      # Package our binaries for Windows.
-      - name: "Windows: packaging FFmpeg."
-        if: matrix.DOCKERFILE == 'windows'
-        run: |
-
-          set -euo pipefail
-
-          # Copy the binary we're looking for and we are done.
-          cp build/ffmpeg.exe .
-
-      # Upload the packaged asset as an artifact.
-      - name: "Uploading the packaged asset."
+      - name: "Keep the package."
         uses: actions/upload-artifact@v7
         with:
-          name: ffmpeg-${{ matrix.name }}
-          path: |
-            ffmpeg-${{ matrix.name }}.tar.gz
-            ffmpeg.exe
-          if-no-files-found: warn
+          name: ${{ matrix.asset }}
+          path: package
+          if-no-files-found: error
+
+  release:
+    name: "Prepare the release"
+
+    # A target that wasn't built, or didn't pass its check, leaves the release unprepared. This is the one job that may write to the repository, and all it uses that for
+    # is to create the draft. Publishing the draft is what has ci.yml send the package to npm.
+    needs: check
+    if: inputs.version
+    runs-on: ubuntu-24.04
+
+    permissions:
+      contents: write
+
+    env:
+      TAG: v${{ inputs.version }}
+
+    steps:
+      - *checkout
+      - *node
+
+      # We prepare a release only for the version that package.json has, only on the default branch, and only once. We look for an earlier one ourselves, because gh
+      # creates a second draft for the same tag without a word, and a release for a tag that exists would be at that tag's commit and not at ours. The releases that gh
+      # lists include the drafts. We ask the remote for the tag, because the checkout doesn't bring any.
+      #
+      # Each lookup succeeds and prints nothing when nothing is there. A lookup that fails can't tell us that, and it stops the job too.
+      - name: "Make sure that the version can be released."
+        env:
+          DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          packaged="$(node -p 'require("./package.json").version')"
+
+          if [ "$VERSION" != "$packaged" ]; then
+
+            echo "This run was asked to release version $VERSION, and package.json has version $packaged." >&2
+            exit 1
+          fi
+
+          if [ "$REF" != "$DEFAULT_REF" ]; then
+
+            echo "This run is on $REF, and a release is prepared on $DEFAULT_REF alone." >&2
+            exit 1
+          fi
+
+          if ! release="$(gh release list --limit 1000 --json tagName --jq '.[] | select(.tagName == env.TAG) | .tagName')"; then
+
+            echo "The lookup of a release named $TAG failed." >&2
+            exit 1
+          fi
+
+          if [ -n "$release" ]; then
+
+            echo "There is a release named $TAG already, published or a draft." >&2
+            exit 1
+          fi
+
+          if ! tag="$(git ls-remote origin "refs/tags/$TAG")"; then
+
+            echo "The lookup of a tag named $TAG failed." >&2
+            exit 1
+          fi
+
+          if [ -n "$tag" ]; then
+
+            echo "There is a tag named $TAG already." >&2
+            exit 1
+          fi
+
+      # We name no package here, which downloads every one that this run has, each into a folder of its own name.
+      - name: "Download the packages."
+        uses: actions/download-artifact@v8
+        with:
+          path: packages
+
+      # What a release holds is up to the targets above. We take every package that the check kept, pass over the unchecked ones, and attach the one file of each package
+      # that bears the package's name, which is the name that install.js downloads it by.
+      #
+      # gh creates the draft first and uploads the files to it afterwards, and it prints the draft's address at the end. When an upload fails, the draft stays behind
+      # without all of its files, and the lookup above refuses another try for as long as it does.
+      - name: "Create the draft release."
+        env:
+          COMMIT: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          files=()
+
+          for package in packages/*; do
+
+            asset="${package##*/}"
+
+            case "$asset" in
+
+              unchecked-*) continue ;;
+            esac
+
+            if [ ! -s "$package/$asset" ]; then
+
+              echo "The package $asset does not have the file $asset." >&2
+              exit 1
+            fi
+
+            files+=("$package/$asset")
+          done
+
+          if [ "${#files[@]}" -eq 0 ]; then
+
+            echo "The check kept no package, and there is nothing to release." >&2
+            exit 1
+          fi
+
+          if ! gh release create "$TAG" --draft --target "$COMMIT" --title "$TAG" --notes "" "${files[@]}"; then
+
+            echo "The draft release could not be completed. A draft for $TAG may stand without every file, and it is to be deleted before another try." >&2
+            exit 1
+          fi

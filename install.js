@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-/* Copyright(C) 2019-2026, The Homebridge Team. All rights reserved.
+/* Copyright(C) 2019-2027, The Homebridge Team. All rights reserved.
  *
  * install.js: Install platform-specific versions of FFmpeg that has been statically built.
  */
@@ -23,6 +23,7 @@ const MAX_REDIRECTS = 5;
 const REQUEST_TIMEOUT_MS = 30000;
 
 // Minimum macOS version we support. The value is a Darwin kernel version, not the user-visible macOS number...kernel 24 corresponds to macOS 15 (Sequoia).
+// That release is also stated in builder/build-ffmpeg, in builder/verify-ffmpeg.mjs, and in the build workflow...they all describe the same release and change together.
 const MACOS_MINIMUM_SUPPORTED_VERSION = 24;
 const MACOS_MINIMUM_SUPPORTED_RELEASE = "Sequoia";
 
@@ -93,10 +94,6 @@ function getDownloadFileName() {
 
       switch(process.arch) {
 
-        case "x64":
-
-          return "ffmpeg-darwin-x86_64.tar.gz";
-
         case "arm64":
 
           return "ffmpeg-darwin-arm64.tar.gz";
@@ -115,26 +112,9 @@ function getDownloadFileName() {
 
           return "ffmpeg-alpine-x86_64.tar.gz";
 
-        case "arm":
-
-          return "ffmpeg-alpine-arm32v7.tar.gz";
-
         case "arm64":
 
           return "ffmpeg-alpine-aarch64.tar.gz";
-
-        default:
-
-          return null;
-      }
-
-    case "freebsd":
-
-      switch(process.arch) {
-
-        case "x64":
-
-          return "ffmpeg-freebsd-x86_64.tar.gz";
 
         default:
 
@@ -184,7 +164,7 @@ function performDownload(downloadUrl, tempFile, ffmpegDownloadPath, redirectCoun
 
     const file = fs.createWriteStream(tempFile);
 
-    // Prevents double-cleanup when multiple error events fire for the same failure.
+    // Prevents double-cleanup when multiple error events fire for the same failure, and tells the finish listener below that the file was closed early.
     let cleaned = false;
 
     const cleanup = () => {
@@ -194,9 +174,17 @@ function performDownload(downloadUrl, tempFile, ffmpegDownloadPath, redirectCoun
         cleaned = true;
         file.close();
 
-        if(fs.existsSync(tempFile)) {
+        // A removal that fails must not throw. We're always inside an event listener here, where nothing catches what is thrown...it would end the installer with an
+        // error and fail the install. A file that stays behind does no harm, because the next attempt writes over it.
+        try {
 
-          fs.unlinkSync(tempFile);
+          if(fs.existsSync(tempFile)) {
+
+            fs.unlinkSync(tempFile);
+          }
+        } catch(error) {
+
+          console.log("File system error: ", error);
         }
       }
     };
@@ -205,6 +193,10 @@ function performDownload(downloadUrl, tempFile, ffmpegDownloadPath, redirectCoun
 
       // GitHub redirects to CDN servers, so we follow 3xx responses to the actual download location.
       if((response.statusCode >= 300) && (response.statusCode < 400) && response.headers.location) {
+
+        // We end the redirect's request here, because its answer holds nothing else we need. Left open, its timeout keeps running, which would end this attempt while
+        // the download is still arriving on another connection.
+        request.destroy();
 
         if(redirectCount >= MAX_REDIRECTS) {
 
@@ -218,8 +210,19 @@ function performDownload(downloadUrl, tempFile, ffmpegDownloadPath, redirectCoun
         // second cleanup.
         cleanup();
 
-        // Resolve both absolute and relative redirect URLs.
-        const redirectUrl = response.headers.location.startsWith("http") ? response.headers.location : new URL(response.headers.location, downloadUrl).toString();
+        // Resolve both absolute and relative redirect URLs. An address that can't be resolved fails this attempt...we're inside an event listener here, where nothing
+        // catches what is thrown.
+        let redirectUrl;
+
+        try {
+
+          redirectUrl = new URL(response.headers.location, downloadUrl).toString();
+        } catch(error) {
+
+          reject(error);
+
+          return;
+        }
 
         performDownload(redirectUrl, tempFile, ffmpegDownloadPath, redirectCount + 1).then(resolve).catch(reject);
 
@@ -228,6 +231,8 @@ function performDownload(downloadUrl, tempFile, ffmpegDownloadPath, redirectCoun
 
       if(response.statusCode !== HTTP_STATUS_OK) {
 
+        // We end this request too, for the same reason...its timeout would otherwise fire during a later attempt.
+        request.destroy();
         cleanup();
         reject(new Error("HTTP " + response.statusCode + " response received."));
 
@@ -251,30 +256,42 @@ function performDownload(downloadUrl, tempFile, ffmpegDownloadPath, redirectCoun
         reject(error);
       });
 
-      file.on("error", (error) => {
-
-        console.log("File system error: ", error);
-        cleanup();
-        reject(error);
-      });
-
-      // The finish event fires after all piped data has been flushed to disk.
+      // The finish event fires after all piped data has been flushed to disk. It also fires when cleanup closes the file of a download that was cut off, and what is on
+      // disk then must never pass for a finished one.
       file.on("finish", () => {
+
+        if(cleaned) {
+
+          return;
+        }
 
         console.log(" - Download complete.");
 
-        if(fs.existsSync(tempFile)) {
+        // A rename that fails must not throw any more than a removal may. It fails this attempt, as every other error here does.
+        try {
 
           fs.renameSync(tempFile, ffmpegDownloadPath);
           resolve();
-        } else {
+        } catch(error) {
 
-          reject(new Error("Downloaded file does not exist."));
+          console.log("File system error: ", error);
+          cleanup();
+          reject(error);
         }
       });
 
       // Pipe directly to the file stream to avoid buffering the entire binary in memory.
       response.pipe(file);
+    });
+
+    // We listen for file errors out here, and not once the server has answered, because opening the file can fail before any answer arrives. An error that nothing
+    // listens for ends the installer and fails the install. This one listener hears the file from the moment it exists until it's closed.
+    file.on("error", (error) => {
+
+      console.log("File system error: ", error);
+      request.destroy();
+      cleanup();
+      reject(error);
     });
 
     request.on("error", (error) => {

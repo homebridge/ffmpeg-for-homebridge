@@ -1,0 +1,57 @@
+# Copyright(C) 2027, The Homebridge Team. All rights reserved.
+#
+# ffmpeg.patch: What our builds change in FFmpeg's own source.
+#
+# FFmpeg's RTP output gains the option opus_clock_rate, which sets the rate that the RTP clock of an Opus stream counts at. FFmpeg fixes that rate at 48000, as RFC 7587
+# says, and HomeKit expects the sample rate it asked for. Without the option, the clock counts at 48000 here too.
+#
+# build-ffmpeg applies this file to the source of the FFmpeg release that the versions file names, and it is written against that release. The build stops when a later
+# one does not take it, and the change then has to be fitted to that release. The versions file holds the checksum of this file, and an edit here needs the new one there.
+diff -ru a/libavformat/rtpenc.c b/libavformat/rtpenc.c
+--- a/libavformat/rtpenc.c
++++ b/libavformat/rtpenc.c
+@@ -37,6 +37,8 @@
+     { "ssrc", "Stream identifier", offsetof(RTPMuxContext, ssrc), AV_OPT_TYPE_UINT, { .i64 = 0 }, 0, UINT32_MAX, AV_OPT_FLAG_ENCODING_PARAM },
+     { "cname", "CNAME to include in RTCP SR packets", offsetof(RTPMuxContext, cname), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, AV_OPT_FLAG_ENCODING_PARAM },
+     { "seq", "Starting sequence number", offsetof(RTPMuxContext, seq), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 65535, AV_OPT_FLAG_ENCODING_PARAM },
++    { "opus_clock_rate", "RTP clock rate of an Opus stream, for receivers that expect the sampling rate in place of the 48000 Hz of RFC 7587",
++      offsetof(RTPMuxContext, opus_clock_rate), AV_OPT_TYPE_INT, { .i64 = 48000 }, 8000, 48000, AV_OPT_FLAG_ENCODING_PARAM },
+     { NULL },
+ };
+ 
+@@ -299,8 +301,17 @@
+         }
+         /* The opus RTP RFC says that all opus streams should use 48000 Hz
+          * as clock rate, since all opus sample rates can be expressed in
+-         * this clock rate, and sample rate changes on the fly are supported. */
+-        avpriv_set_pts_info(st, 32, 1, 48000);
++         * this clock rate, and sample rate changes on the fly are supported.
++         * A receiver that expects the sampling rate as the clock instead is
++         * served by the opus_clock_rate option, which takes any rate that
++         * Opus codes at. */
++        if (s->opus_clock_rate != 8000  && s->opus_clock_rate != 12000 &&
++            s->opus_clock_rate != 16000 && s->opus_clock_rate != 24000 &&
++            s->opus_clock_rate != 48000) {
++            av_log(s1, AV_LOG_ERROR, "Unsupported Opus clock rate %d\n", s->opus_clock_rate);
++            goto fail;
++        }
++        avpriv_set_pts_info(st, 32, 1, s->opus_clock_rate);
+         break;
+     case AV_CODEC_ID_ILBC:
+         if (st->codecpar->block_align != 38 && st->codecpar->block_align != 50) {
+diff -ru a/libavformat/rtpenc.h b/libavformat/rtpenc.h
+--- a/libavformat/rtpenc.h
++++ b/libavformat/rtpenc.h
+@@ -62,6 +62,12 @@
+     int flags;
+ 
+     unsigned int frame_count;
++
++    /**
++     * RTP clock rate of an Opus stream. RFC 7587 fixes it at 48000 Hz, and
++     * some receivers expect the sampling rate of the audio in its place.
++     */
++    int opus_clock_rate;
+ };
+ 
+ typedef struct RTPMuxContext RTPMuxContext;

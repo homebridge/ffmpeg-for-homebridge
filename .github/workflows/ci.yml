@@ -20,14 +20,25 @@ jobs:
   build:
     name: 'Build package'
 
-    # Create the build matrix for all the environments we're validating against.
+    # Create the build matrix for all the environments we're validating against. Each runner is paired with the FFmpeg target its binary is built for. One failed
+    # leg leaves the others running...what each platform's binary can do is worth knowing even when another one falls short.
     strategy:
+      fail-fast: false
       matrix:
-        node-version: [ lts/-2, lts/-1, lts/* ]
-        os: [ ubuntu-latest, macos-latest ]
+        node-version: [ lts/-1, lts/* ]
+        platform:
+          - { os: ubuntu-latest, target: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, target: linux-aarch64 }
+          - { os: macos-latest, target: darwin-arm64 }
+          - { os: windows-latest, target: windows-x86_64 }
 
     # Specify the environments we're going to build in.
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.platform.os }}
+
+    # Windows runners default to PowerShell. We use Bash everywhere, which lets one script serve every platform.
+    defaults:
+      run:
+        shell: bash
 
     # Execute the build activities.
     steps:
@@ -38,6 +49,9 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
+
+      - name: Test the FFmpeg check.
+        run: node --test builder/verify-ffmpeg.test.mjs
 
       - name: Build and install the package with a clean slate.
         run: |
@@ -50,6 +64,9 @@ jobs:
       # therefore passes whether or not FFmpeg arrived, and we check for it here. The installer fetches the release that matches the package version, which exists
       # only once that version has been released. On a release run that version is the one about to be published, and it must install...on any other run we test
       # the latest published release instead. We always look to the main repository's releases, since that is where the installer downloads from.
+      #
+      # Arriving isn't enough. The binary must also be the one this platform needs: built for its processor, self-contained, with everything HomeKit camera plugins
+      # ask of it, and able to run the commands they give it. builder/verify-ffmpeg.mjs checks all of that, and a release is published only when every platform passes.
       - name: Verify the installer delivers a working FFmpeg.
         run: |
           if [ "$GITHUB_EVENT_NAME" = "release" ]; then
@@ -61,22 +78,30 @@ jobs:
 
           echo "Testing the installer against release v$version."
 
-          rm -rf .build ffmpeg
+          rm -rf .build ffmpeg ffmpeg.exe
           npm_package_version="$version" node install.js
 
-          node -e '
-            const ffmpeg = require("./index.js");
+          ffmpeg="$(node -p 'require("./index.js") ?? ""')"
 
-            if(!ffmpeg) {
+          if [ -z "$ffmpeg" ]; then
+            echo "The installer did not deliver FFmpeg." >&2
+            exit 1
+          fi
 
-              console.error("The installer did not deliver FFmpeg.");
-              process.exit(1);
-            }
-
-            require("node:child_process").execFileSync(ffmpeg, ["-version"], { stdio: "inherit" });
-          '
+          node builder/verify-ffmpeg.mjs --binary "$ffmpeg" --target "$TARGET" --dump "capabilities-$TARGET.txt"
         env:
           GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.platform.target }}
+
+      # We keep the list of everything each platform's FFmpeg can do, which is what a new build is compared with. It matters most when the check above fails, and one
+      # Node version is enough because the list is the same on all of them. Losing it is never a reason to hold back a release.
+      - name: Keep the list of what FFmpeg can do.
+        if: ${{ !cancelled() && (matrix.node-version == 'lts/*') }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: capabilities-${{ matrix.platform.target }}
+          path: capabilities-${{ matrix.platform.target }}.txt
 
   publish:
     name: 'Publish package'
