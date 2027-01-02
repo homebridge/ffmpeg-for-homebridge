@@ -442,6 +442,7 @@ describe("checkTarget", () => {
     [ "9.0", { major: 9 }, true ],
     [ "14.7", { major: 14, minor: 7 }, true ],
     [ "15.0", { major: 15 }, true ],
+    [ "15.7.1", { major: 15, minor: 7, patch: 1 }, true ],
     [ "26.0", { major: 26 }, true ],
     [ "26.0.1", { major: 26, patch: 1 }, false ],
     [ "26.1", { major: 26, minor: 1 }, false ],
@@ -454,6 +455,9 @@ describe("checkTarget", () => {
 
       assert.equal(outcome.passed, passed);
       assert.ok(outcome.message.includes("macOS " + version));
+
+      // A failure ends by naming the oldest macOS we serve, which is what the reader of a failed build goes by. A pass has no such clause.
+      assert.equal(outcome.message.endsWith(", and we serve macOS 26.0."), !passed);
     });
   }
 
