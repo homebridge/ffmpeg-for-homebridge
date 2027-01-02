@@ -442,9 +442,10 @@ describe("checkTarget", () => {
     [ "9.0", { major: 9 }, true ],
     [ "14.7", { major: 14, minor: 7 }, true ],
     [ "15.0", { major: 15 }, true ],
-    [ "15.0.1", { major: 15, patch: 1 }, false ],
-    [ "15.1", { major: 15, minor: 1 }, false ],
-    [ "26.0", { major: 26 }, false ]
+    [ "26.0", { major: 26 }, true ],
+    [ "26.0.1", { major: 26, patch: 1 }, false ],
+    [ "26.1", { major: 26, minor: 1 }, false ],
+    [ "27.0", { major: 27 }, false ]
   ]) {
 
     test("a binary for darwin-arm64 that needs macOS " + version + (passed ? " passes" : " fails"), () => {

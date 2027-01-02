@@ -50,12 +50,12 @@ import { tmpdir } from "node:os";
  */
 
 /* The targets we build for. Each one names the operating system whose rules its binary follows, and the executable format and processor its header must show. A macOS
- * target also names the oldest macOS we serve. That version is also stated in build-ffmpeg, in install.js as a Darwin kernel version, and in the build workflow as the
- * machine that checks the finished binary...they all describe the same release and change together.
+ * target also names the oldest macOS we serve. That version is also stated in build-ffmpeg, in install.js as a Darwin kernel version, in the build workflow as the
+ * machine that checks the finished binary, and in the README...they all describe the same release and change together.
  */
 const TARGETS = Object.freeze({
 
-  "darwin-arm64": { format: "Mach-O", machine: "arm64", minimumMacOS: "15.0", os: "darwin" },
+  "darwin-arm64": { format: "Mach-O", machine: "arm64", minimumMacOS: "26.0", os: "darwin" },
   "linux-aarch64": { format: "ELF", machine: "AArch64", os: "linux" },
   "linux-x86_64": { format: "ELF", machine: "x86-64", os: "linux" },
   "windows-x86_64": { format: "PE32+", machine: "x86-64", os: "windows" }

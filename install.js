@@ -22,10 +22,11 @@ const MAX_REDIRECTS = 5;
 // Network timeout in milliseconds. Connections that don't respond within this time will be aborted.
 const REQUEST_TIMEOUT_MS = 30000;
 
-// Minimum macOS version we support. The value is a Darwin kernel version, not the user-visible macOS number...kernel 24 corresponds to macOS 15 (Sequoia).
-// That release is also stated in builder/build-ffmpeg, in builder/verify-ffmpeg.mjs, and in the build workflow...they all describe the same release and change together.
-const MACOS_MINIMUM_SUPPORTED_VERSION = 24;
-const MACOS_MINIMUM_SUPPORTED_RELEASE = "Sequoia";
+// Minimum macOS version we support. The value is a Darwin kernel version, not the user-visible macOS number...kernel 25 corresponds to macOS 26 (Tahoe).
+// That release is also stated in builder/build-ffmpeg, in builder/verify-ffmpeg.mjs, in the build workflow, and in the README...they all describe the same release and
+// change together.
+const MACOS_MINIMUM_SUPPORTED_VERSION = 25;
+const MACOS_MINIMUM_SUPPORTED_RELEASE = "Tahoe";
 
 // File system constants.
 const CACHE_DIR_NAME = ".build";
@@ -538,14 +539,14 @@ function failGracefully(message, cleanupPath) {
  */
 async function install() {
 
-  // The recursive option makes mkdirSync idempotent...it's a no-op when the directory already exists.
+  // The recursive option makes mkdirSync safe to call more than once...it's a no-op when the directory already exists.
   fs.mkdirSync(ffmpegCache(), { recursive: true });
 
   const platform = os.platform();
   const isWindows = platform === "win32";
   const binaryName = isWindows ? FFMPEG_BINARY_NAME_WINDOWS : FFMPEG_BINARY_NAME_UNIX;
 
-  // Older macOS versions lack the system libraries our precompiled binaries are linked against.
+  // We build the Mac binary for the minimum release named above and later ones, and check it on that release...a Mac on an older release needs an FFmpeg of its own.
   if((platform === "darwin") && (parseInt(os.release().split(".")[0]) < MACOS_MINIMUM_SUPPORTED_VERSION)) {
 
     failGracefully("ffmpeg-for-homebridge: macOS versions older than " + MACOS_MINIMUM_SUPPORTED_RELEASE +
