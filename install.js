@@ -239,14 +239,25 @@ function performDownload(downloadUrl, tempFile, ffmpegDownloadPath, redirectCoun
         return;
       }
 
-      // Default to 1 to avoid divide-by-zero when the content-length header is missing.
-      const totalBytes = parseInt(response.headers["content-length"], 10) || 1;
+      // A running percentage needs a terminal, where each figure overwrites the last. A log keeps every write...there we stay quiet until the download ends. It also
+      // needs the server to tell us the size of the file.
+      const totalBytes = parseInt(response.headers["content-length"], 10);
+      const showProgress = (process.stdout.isTTY === true) && (totalBytes > 0);
       let downloadedBytes = 0;
+      let shownPercent = -1;
 
       response.on("data", (chunk) => {
 
         downloadedBytes += chunk.length;
-        process.stdout.write("\r" + Math.round((downloadedBytes / totalBytes) * 100).toString() + "%.");
+
+        const percent = Math.round((downloadedBytes / totalBytes) * 100);
+
+        // We write only when the whole percentage moves, and not for every piece of the file that arrives.
+        if(showProgress && (percent !== shownPercent)) {
+
+          shownPercent = percent;
+          process.stdout.write("\r" + percent.toString() + "%.");
+        }
       });
 
       response.on("error", (error) => {
@@ -265,7 +276,8 @@ function performDownload(downloadUrl, tempFile, ffmpegDownloadPath, redirectCoun
           return;
         }
 
-        console.log(" - Download complete.");
+        // In a terminal this finishes the line the percentage is on. Anywhere else it is a line of its own.
+        console.log(showProgress ? " - Download complete." : "Download complete.");
 
         // A rename that fails must not throw any more than a removal may. It fails this attempt, as every other error here does.
         try {
