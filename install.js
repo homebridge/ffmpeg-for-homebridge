@@ -546,18 +546,20 @@ async function install() {
   const isWindows = platform === "win32";
   const binaryName = isWindows ? FFMPEG_BINARY_NAME_WINDOWS : FFMPEG_BINARY_NAME_UNIX;
 
-  // We build the Mac binary for the minimum release named above and later ones, and check it on that release...a Mac on an older release needs an FFmpeg of its own.
-  if((platform === "darwin") && (parseInt(os.release().split(".")[0]) < MACOS_MINIMUM_SUPPORTED_VERSION)) {
-
-    failGracefully("ffmpeg-for-homebridge: macOS versions older than " + MACOS_MINIMUM_SUPPORTED_RELEASE +
-      " are not supported, you will need to install a working version of FFmpeg manually.");
-  }
-
+  // We look for this platform's binary before we look at the macOS release. A Mac whose processor we don't build for is then told that its processor is the
+  // reason...a newer macOS would not bring it a binary.
   const ffmpegDownloadFileName = getDownloadFileName();
 
   if(!ffmpegDownloadFileName) {
 
     failGracefully("ffmpeg-for-homebridge: " + platform + " " + process.arch + " is not supported, you will need to install a working version of FFmpeg manually.");
+  }
+
+  // We build the Mac binary for the minimum release named above and later ones, and check it on that release...a Mac on an older release needs an FFmpeg of its own.
+  if((platform === "darwin") && (parseInt(os.release().split(".")[0]) < MACOS_MINIMUM_SUPPORTED_VERSION)) {
+
+    failGracefully("ffmpeg-for-homebridge: macOS versions older than " + MACOS_MINIMUM_SUPPORTED_RELEASE +
+      " are not supported, you will need to install a working version of FFmpeg manually.");
   }
 
   // The version is included in the cache filename to support multiple versions being cached simultaneously.
