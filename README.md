@@ -32,7 +32,7 @@ FFmpeg's own encoders, decoders, muxers, and filters are there too, with few exc
 | OS                                  | Supported Architectures        |
 |-------------------------------------|--------------------------------|
 | Linux                               | x86_64, aarch64                |
-| macOS 15.0 (Sequoia) or newer       | arm64 (Apple Silicon)          |
+| macOS 26.0 (Tahoe) or newer         | arm64 (Apple Silicon)          |
 | Raspberry Pi 4 (64-bit system)      | aarch64                        |
 | Windows 10 or newer                 | x86_64                         |
 

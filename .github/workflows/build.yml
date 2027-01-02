@@ -33,15 +33,15 @@ jobs:
 
     # The targets, each with the machine that builds it, the one that checks it, and the file that install.js downloads for it. A Linux target builds on a machine of its
     # own processor, in a container that builder/build-ffmpeg starts, and it is checked outside that container. The Windows target builds in a container on Linux, where
-    # its binary cannot run. macos-15 is the oldest macOS we serve, and follows the version that builder/build-ffmpeg states...a binary built on a newer one has to prove
-    # itself there. windows-2022 is the oldest Windows that GitHub has.
+    # its binary cannot run. macos-26 is the oldest macOS we serve, and follows the version that builder/build-ffmpeg states...the Mac binary has to prove itself there,
+    # whichever macOS built it. windows-2022 is the oldest Windows that GitHub has.
     #
     # One failed target leaves the others running, and it still fails the run.
     strategy: &targets
       fail-fast: false
       matrix:
         include:
-          - { target: darwin-arm64, builder: macos-26, checker: macos-15, asset: ffmpeg-darwin-arm64.tar.gz }
+          - { target: darwin-arm64, builder: macos-26, checker: macos-26, asset: ffmpeg-darwin-arm64.tar.gz }
           - { target: linux-aarch64, builder: ubuntu-24.04-arm, checker: ubuntu-24.04-arm, asset: ffmpeg-alpine-aarch64.tar.gz }
           - { target: linux-x86_64, builder: ubuntu-24.04, checker: ubuntu-24.04, asset: ffmpeg-alpine-x86_64.tar.gz }
           - { target: windows-x86_64, builder: ubuntu-24.04, checker: windows-2022, asset: ffmpeg.exe }

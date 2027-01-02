@@ -101,8 +101,8 @@ set_libraries() {
   TARGET_LIBRARIES=(zlib x264 x265 fdk-aac opus speex dav1d "$@")
 }
 
-# Apple Silicon, on the oldest macOS we serve and later. That version is also stated in verify-ffmpeg.mjs, in install.js as a Darwin kernel version, and in the build
-# workflow as the machine that checks the finished binary...they all describe the same release and change together.
+# Apple Silicon, on the oldest macOS we serve and later. That version is also stated in verify-ffmpeg.mjs, in install.js as a Darwin kernel version, in the build
+# workflow as the machine that checks the finished binary, and in the README...they all describe the same release and change together.
 #
 # We name the SDK ourselves because Apple's compiler searches /usr/local for headers and libraries when nobody does, and that is where Homebrew lives on an Intel Mac.
 # CMake searches Homebrew's folders on every Mac, and we tell it to pass over them. Everything FFmpeg takes from macOS is named, because we switch off its own search for
@@ -126,7 +126,7 @@ target_darwin-arm64() {
   TARGET_PROCESSORS=()
   TARGET_TOOLS=(cmake-macos ninja-macos meson pkgconf)
   TARGET_HEADERS=()
-  TARGET_ENVIRONMENT=("MACOSX_DEPLOYMENT_TARGET=15.0" "SDKROOT=${sdk}")
+  TARGET_ENVIRONMENT=("MACOSX_DEPLOYMENT_TARGET=26.0" "SDKROOT=${sdk}")
 
   set_libraries openssl
 
